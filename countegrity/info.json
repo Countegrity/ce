@@ -1,0 +1,16 @@
+{
+    "author": ["Countegrity contributors"],
+    "name": "Countegrity CE",
+    "url": "https://countegrity.com",
+    "description": "Enforce strict sequential counting in Discord counting-gimmick channels: every message must be exactly the previous count plus one, by a different person, with nothing else in it. Anything else is removed on arrival, with a short notice.",
+    "end_user_data_statement": "This cog stores per-channel counting state: the current count, the last count author's user id, and a ledger of count number to message id pairs. A pending repair notice stores the ids of the users involved. It stores no message content. All user ids are scrubbed when a user requests deletion.",
+    "install_msg": "Thanks for installing Countegrity CE.\n\nImportant: the bot must have the privileged **Message Content intent** enabled in the Discord developer portal, or counts are seen as empty text and everything gets deleted. The bot also needs **Manage Messages**, **Read Message History** and **Send Messages** in each counting channel.\n\nAfter loading, admins run `[p]count setchannel` in a counting channel to enable it.",
+    "min_bot_version": "3.5.0",
+    "min_python_version": [3, 9],
+    "short": "Enforce sequential counting in counting channels",
+    "tags": ["counting", "count", "game", "fun", "moderation"],
+    "type": "COG",
+    "hidden": false,
+    "disabled": false,
+    "requirements": []
+}

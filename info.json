@@ -1,0 +1,8 @@
+{
+    "author": ["Countegrity contributors"],
+    "name": "Countegrity CE",
+    "url": "https://countegrity.com",
+    "short": "Enforce sequential counting in counting channels",
+    "description": "A Red cog that enforces the count in Discord counting-gimmick channels, idempotently, by evaluating the whole channel log periodically and recent logs on every new addition.",
+    "install_msg": "Add by cog with `[p]cog install countegrity countegrity`, then `[p]load countegrity`. See https://countegrity.com for setup; the bot needs the Message Content intent and, in each counting channel, Manage Messages and Read Message History."
+}

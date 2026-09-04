@@ -1,0 +1,132 @@
+"""Pure sectioned-audit logic for Countegrity: no Discord imports, unit-testable.
+
+The audit's promise is that the whole channel log is re-derived against the
+checkpoint every day, regardless of how long the channel is. Doing that with
+one whole-log read would burst the history rate limit for long channels, so
+the log is split into fixed numeric *sections* (``section_size`` counts each)
+and every section is re-derived independently: the messages that belong to it
+are replayed against the persisted ledger *prefix* (everything the checkpoint
+recorded below the section), which makes a section verify deterministically
+and idempotently -- replaying the same messages always yields the same
+derived entries, exactly like a whole-log rebuild but without re-reading
+anything older than the section.
+
+Correctness rests on the prefix being exact, which holds because:
+
+- the persisted ledger is only ever written under the channel lock (live
+  traffic and tail folds), and
+- the numbers below the recorded tip are dense: a missing count / edited
+  message raises a repair notice and freezes the channel until an admin
+  confirms, so the audit never has to sweep across an un-recorded gap.
+
+A section is verified as *consistent* when every number the checkpoint
+recorded in it re-derives to the same message id; a number it recorded but
+the replay lost is a breach (its message was deleted, or edited until it no
+longer reads as its count). Violations the replay classifies are only
+deletable when they back no recorded ledger row (the same deletion gate the
+whole-log scan always used), so a partial read can never delete a count.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Optional
+
+from .ledger import ACCEPTED, Ledger, Record, Verdict, mask_bits, mask_of_entries, mask_range
+
+__all__ = ["next_section", "replay_section", "span_missing"]
+
+
+@dataclass(frozen=True)
+class SectionStep:
+    """The next section a sweep should visit (see :func:`next_section`)."""
+
+    start: int  # first number of the section (inclusive)
+    end: int  # last number of the section (inclusive)
+    next_top: int  # the walk position after this section (0 = rotation done)
+    completes_rotation: bool  # this section covers number 1: the rotation ends
+
+
+def next_section(
+    next_top: Optional[int], current: int, section_size: int
+) -> Optional[SectionStep]:
+    """The next section to sweep for a channel at *current*, or ``None`` when
+    the channel has nothing recorded.
+
+    Sections are fixed number ranges of ``section_size`` counts. The sweep
+    visits them newest-first: it starts at the section containing the
+    recorded tip and walks down one section at a time, so new counts are
+    audited before anything deeper (deprioritizing the older items). When
+    the walk reaches number 1 the rotation is complete and the walk restarts
+    from the tip on the next pass. A tip that grew while the walk was in
+    flight is folded by the tail drain; the walk position itself only ever
+    decreases, and a wiped (shrunken) ledger clamps it back to the tip.
+    """
+    if current < 1:
+        return None
+    size = max(1, section_size)
+    top = current if next_top is None or not (0 < next_top <= current) else next_top
+    start = ((top - 1) // size) * size + 1
+    return SectionStep(start=start, end=top, next_top=start - 1, completes_rotation=start == 1)
+
+
+def replay_section(
+    persisted_entries: Mapping[int, int],
+    start: int,
+    end: int,
+    records: Sequence[Record],
+    *,
+    last_author: Optional[int],
+    allow_same_before: Optional[int] = 0,
+) -> tuple[Ledger, list[tuple[Record, Verdict]]]:
+    """Re-derive numbers [start..end] by replaying *records* after the prefix.
+
+    The prefix is the persisted ledger up to ``start - 1`` -- its count, last
+    author and entries are the replay's starting state -- so the section is
+    verified in isolation *and* idempotently (replaying the same messages
+    always yields the same derived ledger, like a whole-log rebuild, because
+    only the section's own messages and the immutable prefix are consulted).
+
+    Records are expected oldest-first, the order discord's history returns.
+    Records that replay as ACCEPTED advance the derived ledger; violations
+    are returned for the caller's deletion gate. Records from bots/webhooks
+    are ignored, exactly as when the log is built live.
+    """
+    prefix = {n: mid for n, mid in persisted_entries.items() if n < start}
+    ledger = Ledger(
+        current=start - 1 if start > 1 else 0,
+        last_author=last_author,
+        entries=prefix,
+        allow_same_before=allow_same_before,
+    )
+    violations: list[tuple[Record, Verdict]] = []
+    for record in records:
+        verdict = ledger.ingest(record)
+        if verdict.kind == ACCEPTED:
+            continue
+        if verdict.is_violation:
+            violations.append((record, verdict))
+    return ledger, violations
+
+
+def span_missing(
+    persisted_entries: Mapping[int, int],
+    derived_entries: Mapping[int, int],
+    start: int,
+    end: int,
+) -> list[int]:
+    """Numbers in [start..end] the checkpoint recorded but the replay lost.
+
+    A count whose message is gone (deleted) or no longer reads as its number
+    (edited) never makes it into the derived entries, so ``persisted -
+    derived`` restricted to the section is exactly the set of breaches there.
+    Sorted ascending; the first entry drives the repair notice, mirroring
+    :func:`countegrity.ledger.detect_holes` for whole logs. Computed on
+    integer bitsets (see :mod:`countegrity.ledger`) so a section comparison
+    never builds temporary sets.
+    """
+    persisted = mask_of_entries(persisted_entries)
+    derived = mask_of_entries(derived_entries)
+    span = mask_range(max(1, start), end)
+    return mask_bits(persisted & ~derived & span)
