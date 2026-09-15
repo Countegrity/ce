@@ -146,7 +146,15 @@ async def test_live_count_arriving_inside_a_fold_is_not_a_gap_jump(config_fr):
         # the checkpoint
         log += [rec(1_000_000 + n, str(n), 100 + (n % 2)) for n in (21, 22, 23)]
         _real_history_channel(channel, log)
-        channel.fetch_message = AsyncMock(return_value=None)
+        # ... and really in the channel, so the cache's tip proves itself to
+        # the live path by resolving its message
+        fetch_map(
+            channel,
+            {
+                r.message_id: make_message(channel, r.content, r.author_id, r.message_id)
+                for r in log
+            },
+        )
         snapshot = await cog._get_state_fast(channel)
         assert snapshot["current"] == 20
 
@@ -190,7 +198,15 @@ async def test_cancelled_fold_does_not_delete_the_next_count(config_fr):
 
         log += [rec(1_000_000 + n, str(n), 100 + (n % 2)) for n in (21, 22)]
         _real_history_channel(channel, log)
-        channel.fetch_message = AsyncMock(return_value=None)
+        # the counts 21-22 really are in the channel: their messages resolve,
+        # so the live path can prove the cache's tip (and recover its author)
+        fetch_map(
+            channel,
+            {
+                r.message_id: make_message(channel, r.content, r.author_id, r.message_id)
+                for r in log
+            },
+        )
         snapshot = await cog._get_state_fast(channel)
 
         real_save = cog._save_state_if_unchanged

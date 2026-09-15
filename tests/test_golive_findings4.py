@@ -136,9 +136,9 @@ async def test_sweep_finishes_a_rotation_on_a_log_past_the_record_cap(config_fr,
         real_read = cog._read_history
 
         async def read(channel_, **kw):
-            records, truncated = await real_read(channel_, **kw)
+            records, truncated, failed = await real_read(channel_, **kw)
             reads.append((len(records), truncated))
-            return records, truncated
+            return records, truncated, failed
 
         cog._read_history = read
         for pass_number in range(4):

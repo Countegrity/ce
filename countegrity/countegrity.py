@@ -503,11 +503,16 @@ class Countegrity(commands.Cog):
         scalars (a superseded catch-up is cancelled at its save and leaves it
         there). Judging a new count against the stale scalars would delete the
         very count the channel is waiting for, so the checkpoint is advanced
-        (never backwards) over the provable run. The author lock is recovered
-        from the tip's message -- the cache stores no authors -- and left open
-        for this one count when that message cannot be fetched, rather than
-        judging against the durable author, which the folded run may have
-        flipped.
+        (never backwards) over the provable run. The advance is only sound
+        when the run's tip can be *proven*: fetching the tip's message both
+        recovers the author lock (the cache stores no authors) and shows the
+        count still exists. A tip that cannot be fetched -- deleted while the
+        bot was down, so no delete event rolled it back, or a fetch that failed
+        outright -- is no more provable than a deleted mid-sequence count,
+        exactly as in :meth:`_fold_from_cache`: the durable checkpoint stays
+        the base, so the incoming count is judged (and rejected) against it
+        instead of being accepted over a count that may be missing. The log is
+        left to re-derive the rest.
         """
         ledger = self._ledger_from_state(channel, state)
         if ledger is None:
@@ -525,14 +530,37 @@ class Countegrity(commands.Cog):
             # the cache was trimmed while the tip was fetched: stay on the
             # durable checkpoint and let the fold re-derive from the log
             return ledger
+        if tip_message is None:
+            # the tip's message does not exist: the cache run past the
+            # checkpoint is not provable, so the durable checkpoint is the
+            # judgement base
+            return ledger
         ledger.current = tip_number
         ledger._mask = mask
-        ledger.last_author = (
-            self._record_from_message(tip_message).author_id
-            if tip_message is not None
-            else None
-        )
+        ledger.last_author = self._record_from_message(tip_message).author_id
         return ledger
+
+    def _visible_tip(self, channel: discord.TextChannel, state: dict[str, Any]) -> int:
+        """The newest recorded count, without proving its message exists.
+
+        The delete and edit handlers act on a message that has just changed,
+        so a fetch can prove nothing about the tip (it may be the very message
+        that is gone): they need the *visible* tip -- the store cache's dense
+        run past the durable scalars, the live path's own appends -- to tell a
+        tip change (a no-hole rollback) from a mid-sequence breach. Judging
+        them against the lagging scalars would freeze the channel behind a
+        repair notice instead.
+        """
+        try:
+            current = int(state.get("current", 0))
+        except (TypeError, ValueError):
+            return 0
+        ledger = self._ledger_from_state(channel, state)
+        if ledger is None:
+            return current
+        store = self._store_for(channel)
+        run = self._provable_run(store, ledger.current) if store is not None else None
+        return run[0] if run is not None else ledger.current
 
     def _state_from_ledger(
         self, state: dict[str, Any], ledger: Ledger, last_message_id: Optional[int] = None
@@ -806,12 +834,12 @@ class Countegrity(commands.Cog):
         number = next((n for n, mid in entries.items() if mid == message_id), None)
         if number is None:
             return
-        # Judge the tip against the same checkpoint the live path uses: the
-        # durable scalars can lag the store cache after a cancelled or
-        # superseded fold, and a deleted *visible* tip must roll back, not
-        # freeze the channel behind a repair notice.
-        ledger = await self._live_ledger(channel, state)
-        tip = ledger.current if ledger is not None else int(state.get("current", 0))
+        # Judge against the *visible* tip, not the durable scalar: the scalars
+        # can lag the store cache after a cancelled or superseded fold, and a
+        # deleted visible tip must roll back, not freeze the channel behind a
+        # repair notice. The deleted message may be the tip itself, so its
+        # existence proves nothing here.
+        tip = self._visible_tip(channel, state)
         if number == tip:
             await self._drop_deleted_tip(channel, state, number)
             return
@@ -848,11 +876,12 @@ class Countegrity(commands.Cog):
             state = await self._get_state(channel)
             if state is None:
                 return
-            # The live checkpoint, not the (possibly lagging) durable scalar:
-            # the store cache may hold counts a cancelled/superseded fold never
-            # saved, and an edited *visible* tip must auto-enforce, not freeze.
-            ledger = await self._live_ledger(channel, state)
-            tip = ledger.current if ledger is not None else int(state.get("current", 0))
+            # The visible checkpoint, not the (possibly lagging) durable
+            # scalar: the store cache may hold counts a cancelled/superseded
+            # fold never saved, and an edited *visible* tip must auto-enforce,
+            # not freeze. The edited message may be the tip itself, so its
+            # existence proves nothing here.
+            tip = self._visible_tip(channel, state)
             notice = state.get("notice")
             if notice is not None and notice.get("offender_message_id") == payload.message_id:
                 # The noticed message was edited again: restored to a valid
@@ -1151,7 +1180,7 @@ class Countegrity(commands.Cog):
             absorbed = await self._fold_from_cache(channel, snapshot, enforce=enforce)
             if absorbed is not None:
                 return absorbed
-        records, truncated = await self._read_history(
+        records, truncated, _ = await self._read_history(
             channel, after=snapshot["last_message_id"], page_cap=page_cap
         )
         if not records:
@@ -1267,7 +1296,7 @@ class Countegrity(commands.Cog):
         # absorb just skipped, repriced from the tip instead of the stale
         # checkpoint. The jump and the probe fold persist in one save, so the
         # merge guard still compares against this fold's original snapshot.
-        records, truncated = await self._read_history(channel, after=mid, page_cap=1)
+        records, truncated, _ = await self._read_history(channel, after=mid, page_cap=1)
         violations: list[tuple[Record, Verdict]] = []
         for record in records:
             verdict = ledger.ingest(record)
@@ -1497,7 +1526,7 @@ class Countegrity(commands.Cog):
         intact channel on a repair that deletes every real count above the
         checkpoint.
         """
-        records, truncated = await self._read_history(
+        records, truncated, _ = await self._read_history(
             channel, after=None, page_cap=self.tuning.enable_page_cap
         )
         try:
@@ -1669,7 +1698,7 @@ class Countegrity(commands.Cog):
         # deeper section is scoped to its own span -- its recorded top count
         # -- so the newer log above it cannot eat the read budget.
         stop_after = entries.get(end) if end < current else None
-        records, truncated = await self._read_history(
+        records, truncated, _ = await self._read_history(
             channel,
             after=anchor_mid,
             page_cap=read_pages,
@@ -1941,7 +1970,7 @@ class Countegrity(commands.Cog):
         top = hole_number - 1
         while top >= 1:
             start = ((top - 1) // size) * size + 1
-            records, truncated = await self._read_history(
+            records, truncated, _ = await self._read_history(
                 channel,
                 after=entries.get(start - 1),
                 page_cap=read_pages,
@@ -1969,13 +1998,13 @@ class Countegrity(commands.Cog):
         stop_above: Optional[int] = None,
         recorded: Optional[Mapping[int, int]] = None,
         span_top: Optional[int] = None,
-    ) -> tuple[list[Record], bool]:
+    ) -> tuple[list[Record], bool, bool]:
         """Fetch up to ``page_cap * 100`` records oldest-first after *after*
-        (or the channel start); `(records, truncated)`. When *stop_after* is
-        given (the sweep section's recorded top count), the read stops there
-        instead of chasing the whole newer log, so a deep section is scoped
-        to its own span and a long channel's later sections do not eat the
-        cap.
+        (or the channel start); `(records, truncated, failed)`. When
+        *stop_after* is given (the sweep section's recorded top count), the
+        read stops there instead of chasing the whole newer log, so a deep
+        section is scoped to its own span and a long channel's later sections
+        do not eat the cap.
 
         When *span_top* is given (the message id of a span's recorded top
         count), every record up to it is read whatever the budget, and the
@@ -2016,7 +2045,11 @@ class Countegrity(commands.Cog):
         read filled it: a dense sweep section of exactly ``cap`` records (the
         production shape where ``audit_section_size == audit_read_pages * 100``)
         must prove complete, so the read probes one record past the cap and
-        only then reports truncation.
+        only then reports truncation. A read cut off by an error is also
+        ``truncated``, and ``failed`` tells the two apart: a caller that can
+        only defer to a later read of the *same range* (the takeover's tail
+        reconcile) may treat a capped read as complete-up-to-the-cap, but a
+        failed one says nothing about where the log ends and must be refused.
 
         Requests are paced at page boundaries (every 100 records; ``sleep``
         fires only when the next page is actually about to be fetched) so a
@@ -2026,6 +2059,7 @@ class Countegrity(commands.Cog):
         records: list[Record] = []
         message_cap = page_cap * 100
         truncated = False
+        failed = False
         # The budget bounds the records past the span, not everything read: see
         # the *span_top* paragraph above. Without a span, every record is past
         # it, so this counter is exactly the read's length.
@@ -2072,10 +2106,12 @@ class Countegrity(commands.Cog):
         except discord.Forbidden:
             log.warning("no permission to read history in %s (%d)", channel.id, channel.guild.id)
             truncated = True  # stopped early: never let a partial read look complete
+            failed = True
         except discord.HTTPException:
             log.exception("history read failed in %s", channel.id)
             truncated = True
-        return records, truncated
+            failed = True
+        return records, truncated, failed
 
     # ------------------------------------------------------------------ #
     # the missing-count repair notice
@@ -2735,6 +2771,21 @@ class Countegrity(commands.Cog):
         reply += f"Next count: {_format_number(int(state['current']) + 1)}."
         await ctx.send(reply)
 
+    def _takeover_unreadable(
+        self, channel: discord.TextChannel
+    ) -> tuple[None, str, list[tuple[Record, Verdict]], bool]:
+        """The refusal for a takeover scan whose read cannot be trusted."""
+        return (
+            None,
+            (
+                f"Counting is not enabled in {channel.mention}: the channel log "
+                "could not be fully read, so it cannot be validated. Nothing was "
+                "changed; run this command again."
+            ),
+            [],
+            False,
+        )
+
     async def _takeover_state(
         self, channel: discord.TextChannel
     ) -> tuple[Optional[dict[str, Any]], Optional[str], list[tuple[Record, Verdict]], bool]:
@@ -2751,29 +2802,33 @@ class Countegrity(commands.Cog):
 
         The read is capped at ``enable_page_cap`` pages: a channel longer
         than that is validated up to the cap and the tail is reconciled by
-        the caller (``count_setchannel``) before live counting resumes.
+        the caller (``count_setchannel``) before live counting resumes. That
+        deferral is only sound for a read the cap *stopped*: a read cut off by
+        an error says nothing about where the log ends, and the tail fold
+        cannot repair the short checkpoint when its own read fails too, so such
+        a scan refuses the enable outright.
         """
         page_cap = self.tuning.enable_page_cap
-        records, truncated = await self._read_history(channel, after=None, page_cap=page_cap)
+        records, truncated, failed = await self._read_history(
+            channel, after=None, page_cap=page_cap
+        )
+        if failed:
+            # The read died mid-page, so the log is unknown past the last
+            # record read: the clean prefix it left is not the whole sequence
+            # (the channel may hold counts above it), and the tail fold the
+            # caller runs cannot repair the short checkpoint when its own read
+            # fails too. Refuse and let the admin retry.
+            return self._takeover_unreadable(channel)
         user_records = [r for r in records if not (r.is_bot or r.webhook_id is not None)]
         if not user_records:
             if truncated:
-                # The read failed or was cut off, so the log is unknown, not
+                # The read was cut off at the cap, so the log is unknown, not
                 # empty: recording an empty checkpoint here (current=0 with no
                 # last_message_id) is unrecoverable -- no fold can anchor on it
                 # and the sweep skips a channel at count 0 -- so every real
                 # count would be deleted as a gap jump. Refuse and let the
                 # admin retry.
-                return (
-                    None,
-                    (
-                        f"Counting is not enabled in {channel.mention}: the channel log "
-                        "could not be fully read, so it cannot be validated. Nothing was "
-                        "changed; run this command again."
-                    ),
-                    [],
-                    False,
-                )
+                return self._takeover_unreadable(channel)
             # Empty channel (or bot messages only, fully read): enables fresh.
             return self._new_state(), None, [], False
         clean = rebuild(records)
