@@ -941,12 +941,15 @@ async def test_sweep_sweeps_stale_bot_messages(cc):
 
 
 async def test_truncated_sweep_touches_nothing(cc):
+    # a pass whose read truncates drives nothing: the span's own records are
+    # read whatever the budget, so the truncation here comes from the traffic
+    # *above* it (read_pages=0 leaves the cap for those at zero)
     cog, channel = cc
-    _scan_channel(channel, [rec(1, "1", 100), rec(2, "2", 101)])
+    _scan_channel(channel, [rec(1, "1", 100), rec(2, "2", 101), rec(50, "spam", 999, is_bot=True)])
     channel.send = AsyncMock(return_value=MagicMock(id=900, pin=AsyncMock()))
     fetch_none(channel)
     await seed_upto(cog, channel, 2)
-    await cog._audit_channel(channel, read_pages=0)  # nothing fits in one pass
+    await cog._audit_channel(channel, read_pages=0)
     state = await cog._get_state(channel)
     assert state["current"] == 2
     assert state["notice"] is None
@@ -955,11 +958,16 @@ async def test_truncated_sweep_touches_nothing(cc):
 
 async def test_truncated_sweep_still_respects_the_deletion_gate(cc):
     # a partial pass flags a recorded count (id 30) as out of place; it backs
-    # a ledger entry, so even a truncated sweep must not delete it
+    # a ledger entry, so even a truncated sweep must not delete it. Truncation
+    # comes from the traffic above the span (the span's own records are read
+    # whatever the budget): the cap is one page, so the bot messages beyond
+    # count 3's message truncate the read.
     cog, channel = cc
-    _scan_channel(channel, [rec(30, "3", 101)])
+    records = [rec(30, "3", 101)]
+    records += [rec(100 + i, "spam", 999, is_bot=True) for i in range(100)]
+    _scan_channel(channel, records)
     await seed(cog, channel, current=3, ledger={1: 10, 2: 20, 3: 30})
-    await cog._audit_channel(channel, read_pages=0)  # reads 1 record, then truncates
+    await cog._audit_channel(channel, read_pages=1)  # cap 100: the tail truncates
     channel.delete_messages.assert_not_awaited()
 
 
@@ -1207,15 +1215,43 @@ async def test_sweep_verifies_section_exactly_filling_the_read_cap(config_fr):
         assert state["ledger"] == {str(i): 1000 + i for i in range(1, 201)}
 
 
-async def test_sweep_stays_parked_when_the_section_overflows_the_cap(config_fr):
-    # Guard against over-correcting: a section holding more messages than the
-    # read cap (extra traffic inside the span, before the section's top count)
-    # still reads truncated, so the sweep must not confirm the section or
-    # advance the walk past it.
+async def test_sweep_verifies_a_span_holding_extra_traffic(config_fr):
+    # A span holding extra messages (here: a bot notice inside the [1..100]
+    # span) is still verified: a section is audit_section_size *counts* wide
+    # while the read budget is in *records*, so the span's own records are
+    # read whatever the budget allows. Parking on that false truncation would
+    # silently skip the whole-log re-derivation (finding 3 of
+    # tests/test_golive_findings3.py).
     tuning = Tuning(audit_section_size=100)  # read_pages=1 => cap 100
     channel, _guild = make_channel()
     records = [rec(1500, "notice", 999, is_bot=True)]  # inside the [1..100] span
     records += [rec(2000 + i, str(i), 100 + (i % 2)) for i in range(1, 101)]  # 101 in span
+    _real_history_channel(channel, records)
+    async with cog_with(config_fr, tuning=tuning) as cog:
+        await seed(
+            cog,
+            channel,
+            current=100,
+            last_author=101,
+            last_message_id=2100,
+            ledger={i: 2000 + i for i in range(1, 101)},
+        )
+        await cog._audit_channel(channel, read_pages=1)
+        state = await cog._get_state(channel)
+        assert state["audit"]["next_top"] == 0  # the span verified: rotation done
+        assert state["last_full_scan"] is not None
+        assert state["ledger"] == {str(i): 2000 + i for i in range(1, 101)}
+
+
+async def test_sweep_stays_parked_when_the_tail_overflows_the_cap(config_fr):
+    # The budget still bounds what lies *past* the span (the newer log, which
+    # the tail drain owns): a read truncated above the span's top count must
+    # not confirm the section or advance the walk past it.
+    tuning = Tuning(audit_section_size=100)  # read_pages=1 => cap 100
+    channel, _guild = make_channel()
+    records = [rec(1500, "notice", 999, is_bot=True)]
+    records += [rec(2000 + i, str(i), 100 + (i % 2)) for i in range(1, 101)]
+    records += [rec(3000 + i, "spam", 999, is_bot=True) for i in range(150)]  # past the span
     _real_history_channel(channel, records)
     async with cog_with(config_fr, tuning=tuning) as cog:
         await seed(
@@ -1337,6 +1373,40 @@ async def test_sweep_heals_restored_edit_notice(cc):
 
 
 # takeover (setchannel scan): accept only empty or a clean 1..n sequence
+
+
+async def test_sweep_replaces_a_notice_whose_anchor_is_gone(cc):
+    # a deletion the cog slept through can take the "last intact count" out
+    # from under a pending notice: its repair button can then only refuse, and
+    # nothing would ever re-derive the log, so the sweep must replace it with a
+    # notice built on a count whose message still exists
+    cog, channel = cc
+    # counts 1 and 2 and 5 are in the log; counts 3 and 4's messages are gone
+    _real_history_channel(channel, [rec(10, "1", 100), rec(20, "2", 101), rec(50, "5", 100)])
+    notice = standup_notice(channel, message_id=901)
+    fetch_map(
+        channel,
+        {
+            10: make_message(channel, "1", 100, 10),  # count 3's anchor (id 30) is gone
+            20: make_message(channel, "2", 101, 20),
+            50: make_message(channel, "5", 100, 50),
+            900: make_message(channel, "notice", 999, 900, bot=True),  # the old notice
+        },
+    )
+    await seed(
+        cog,
+        channel,
+        current=5,
+        ledger={n: 10 * n for n in range(1, 6)},
+        notice=make_delete_notice(900, 4, known_good=3, known_good_message_id=30),
+    )
+    await cog._audit_channel(channel)
+    state = await cog._get_state(channel)
+    assert state["notice"]["known_good"] == 2  # not the gone count 3
+    assert state["notice"]["missing_number"] == 3
+    assert state["notice"]["known_good_message_id"] == 20
+    assert state["notice"]["message_id"] == notice.id
+    assert await cog._fetch_or_none(channel, 20) is not None  # confirmable anchor
 
 
 async def test_takeover_derives_existing_sequence(cc):
@@ -2341,7 +2411,12 @@ async def test_bulk_purge_coalesces_repair_notices(cc):
     cog.bot.get_channel = MagicMock(return_value=channel)
     cog.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
     notice = standup_notice(channel)
-    fetch_none(channel)  # the anchor count is not resolved in this mock
+    # the purge took counts 3 and 4's messages; the anchor count (2) is still
+    # there, so the live breach can advertise it
+    fetch_map(
+        channel,
+        {i: make_message(channel, str(i), 100 + (i % 2), i) for i in (1, 2, 5)},
+    )
     await seed_upto(cog, channel, 5, last_message_id=5)
     # events arrive newest-first on purpose: the oldest breach must still win
     for mid in (4, 3):
@@ -2402,20 +2477,27 @@ async def test_live_handler_survives_unreadable_checkpoint(cc):
 
 
 async def test_delete_event_survives_corrupt_ledger_row(cc):
-    # one poisoned ledger row is dropped; the intact rows still protect their
-    # counts against storms and notices (a mid-log deletion still repairs)
+    # One poisoned ledger row is dropped; the intact rows still protect their
+    # counts against storms and notices (a mid-log deletion still repairs).
+    # The dropped row was count 2's, so the notice cannot anchor on it: the
+    # live path proves the last intact count from the log (count 1 here) and
+    # announces the hole right above it, which an admin can actually confirm.
     cog, channel = cc
     cog.tuning = replace(cog.tuning, repair_notice_debounce_seconds=0.0)
     cog.bot.get_channel = MagicMock(return_value=channel)
     cog.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
     notice = standup_notice(channel)
     fetch_none(channel)
+    _real_history_channel(channel, [rec(1, "1", 100), rec(4, "4", 100)])
     await seed(cog, channel, current=4, ledger={1: 1, 2: "junk", 3: 3, 4: 4})
     await cog.on_raw_message_delete(make_edit_payload(channel.id, 3))  # a mid-log row
     task = cog._repair_notices[channel.id]
     await task
     assert channel.send.await_count == 1
-    assert "count 3 is gone" in channel.send.await_args.args[0]
+    assert "count 2 is gone" in channel.send.await_args.args[0]
+    state = await cog._get_state(channel)
+    assert state["notice"]["known_good"] == 1
+    assert state["notice"]["known_good_message_id"] == 1
 
 
 async def test_guild_channel_delete_drops_queued_breach(cc):

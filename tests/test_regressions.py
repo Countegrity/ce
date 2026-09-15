@@ -101,8 +101,9 @@ async def test_lost_pending_repair_notice_does_not_freeze_silently(cc):
     state["notice"] = make_delete_notice(900, 3, known_good=2, known_good_message_id=2)
     await cog._save_state(channel, state)
 
-    # the notice message itself no longer exists
-    fetch_none(channel)
+    # the notice message itself no longer exists; its anchor count does, so
+    # the re-posted notice keeps the same breach (and needs no re-derivation)
+    fetch_map(channel, {2: make_message(channel, "2", 101, 2)})
 
     valid = make_message(channel, "6", 100, 6)
     await cog._handle_message(valid)

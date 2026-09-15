@@ -1676,6 +1676,7 @@ class Countegrity(commands.Cog):
             stop_after=stop_after,
             stop_above=end if end < current else None,
             recorded=entries,
+            span_top=entries.get(end),
         )
         if truncated and not records:
             return False  # a failed or partial read proves nothing: retry later
@@ -1887,6 +1888,32 @@ class Countegrity(commands.Cog):
             return "delete", None
         return "edit", message
 
+    async def _proven_anchor_below(
+        self, channel: discord.TextChannel, state: dict[str, Any], missing_number: int
+    ) -> Optional[int]:
+        """The highest recorded count below *missing_number* whose message exists.
+
+        A repair notice may only advertise a "last intact count" the admin's
+        confirm can prove (see :meth:`_confirm_wipe`): the count right below
+        the breach is fetched first -- the common case, one request -- and a
+        gone one sends the search down the log in bounded section-sized reads
+        (:meth:`_last_intact_below`), because a purge the cog slept through
+        leaves no live event to reason from. ``0`` when nothing below the
+        breach is provable (the repair wipes the channel).
+
+        Returns ``None`` when a partial read leaves the anchor unprovable: the
+        caller keeps its own values rather than guess (the sweep retries).
+        """
+        known_good = missing_number - 1
+        if known_good <= 0:
+            return 0
+        mid = self._entries_of(state).get(known_good)
+        if mid is not None and await self._fetch_or_none(channel, mid) is not None:
+            return known_good
+        return await self._last_intact_below(
+            channel, state, missing_number, read_pages=self.tuning.audit_read_pages
+        )
+
     async def _last_intact_below(
         self,
         channel: discord.TextChannel,
@@ -1921,6 +1948,7 @@ class Countegrity(commands.Cog):
                 stop_after=entries.get(top),
                 stop_above=top,
                 recorded=entries,
+                span_top=entries.get(top),
             )
             if truncated:
                 return None
@@ -1940,6 +1968,7 @@ class Countegrity(commands.Cog):
         stop_after: Optional[int] = None,
         stop_above: Optional[int] = None,
         recorded: Optional[Mapping[int, int]] = None,
+        span_top: Optional[int] = None,
     ) -> tuple[list[Record], bool]:
         """Fetch up to ``page_cap * 100`` records oldest-first after *after*
         (or the channel start); `(records, truncated)`. When *stop_after* is
@@ -1947,6 +1976,16 @@ class Countegrity(commands.Cog):
         instead of chasing the whole newer log, so a deep section is scoped
         to its own span and a long channel's later sections do not eat the
         cap.
+
+        When *span_top* is given (the message id of a span's recorded top
+        count), every record up to it is read whatever the budget: a section
+        is ``audit_section_size`` *counts* wide while the budget bounds
+        *records*, so a span holding extra traffic (a previous counting bot
+        confirming each count, a stray) legitimately needs more records than
+        the budget allows, and truncating on it every pass would park the walk
+        and silently skip the whole-log re-derivation. The budget still bounds
+        what lies past the span -- the newer log, which the tail drain owns.
+        ``None`` (reads that are not a span) keeps the cap absolute.
 
         When *stop_above* is given (a deep section's last number), the read
         also stops at the first *recorded* user count above it (``recorded``
@@ -1984,9 +2023,13 @@ class Countegrity(commands.Cog):
         after_obj = None if after is None else discord.Object(id=after)
         try:
             async for message in channel.history(limit=None, after=after_obj, oldest_first=True):
-                if len(records) >= message_cap:
-                    # A record exists beyond the cap: the read is genuinely
-                    # truncated; it is not appended, keeping records <= cap.
+                if len(records) >= message_cap and (
+                    span_top is None or message.id > span_top
+                ):
+                    # A record beyond the cap (and beyond the span's own
+                    # records, when the caller named them): the read is
+                    # genuinely truncated; it is not appended, keeping
+                    # records <= cap past the span.
                     truncated = True
                     break
                 record = self._record_from_message(message)
@@ -2122,6 +2165,44 @@ class Countegrity(commands.Cog):
             self._repair_args[channel.id] = breach
         self._schedule_task(self._repair_notices, channel.id, self._run_repair_notice(channel))
 
+    async def _prove_breach_anchor(
+        self, channel: discord.TextChannel, breach: dict[str, Any]
+    ) -> dict[str, Any]:
+        """A breach whose advertised "last intact count" is proven against the log.
+
+        A live breach names ``number - 1`` from the ledger alone, but the count
+        right below it may be gone too: a deletion the cog slept through
+        arrived with no event (and a purge leaves the ledger rows behind).
+        Nothing re-derives the log while a notice is pending, so a notice may
+        not advertise an uncorroborated anchor -- the admin's confirm refuses
+        it and the freeze has no exit. The hole is located from the log first
+        (:meth:`_proven_anchor_below`), which turns the breach into the
+        deletion it really is; a consecutive run of deleted counts leaves no
+        recorded message to resume from, so only the log can say where the
+        channel can safely continue.
+        """
+        try:
+            missing_number = int(breach["missing_number"])
+        except (KeyError, TypeError, ValueError):
+            return breach
+        if missing_number <= 1:
+            return breach
+        state = await self._get_state_fast(channel)
+        if state is None:
+            return breach
+        known_good = await self._proven_anchor_below(channel, state, missing_number)
+        if known_good is None or known_good >= missing_number - 1:
+            # a partial read proves nothing, and an intact anchor needs no
+            # adjustment: keep the breach as the caller described it
+            return breach
+        return {
+            "missing_number": known_good + 1,
+            "known_good": known_good,
+            "anchor_message_id": (
+                self._entries_of(state).get(known_good) if known_good > 0 else None
+            ),
+        }
+
     async def _run_repair_notice(self, channel: discord.TextChannel) -> None:
         task = asyncio.current_task()
         try:
@@ -2129,9 +2210,11 @@ class Countegrity(commands.Cog):
             breach = self._repair_args.pop(channel.id, None)
             if breach is None:
                 return
-            if await self._breach_still_holds(channel, breach):
-                async with self._lock_for(channel.id):
-                    await self._raise_notice(channel, **breach)
+            if not await self._breach_still_holds(channel, breach):
+                return
+            breach = await self._prove_breach_anchor(channel, breach)
+            async with self._lock_for(channel.id):
+                await self._raise_notice(channel, **breach)
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -2179,6 +2262,11 @@ class Countegrity(commands.Cog):
         most recent message (every other message is blocked) at the bottom.
         A same-breach notice still visible and most recent is kept; anything
         else is replaced.
+
+        The advertised "last intact count" must already be proven by the
+        caller (:meth:`_prove_breach_anchor` for the live paths): the admin's
+        confirm refuses an anchor whose message is gone, so a notice built on
+        an assumption would freeze the channel with no exit.
         """
         state = await self._get_state(channel)
         if state is None:
@@ -2311,32 +2399,59 @@ class Countegrity(commands.Cog):
             self._notice_views.pop(message_id, None)
         state["notice"] = None
 
+    async def _notice_anchor_holds(
+        self, channel: discord.TextChannel, notice: dict[str, Any]
+    ) -> bool:
+        """True when the notice's "last intact count" still has its message.
+
+        A notice that advertises a count whose message is gone is a dead end:
+        ``_confirm_wipe`` refuses it, so the freeze can only be lifted by
+        re-deriving the log into a notice with a proven anchor. An edit notice
+        needs its anchor just as much -- its button offers the same wipe.
+        """
+        if int(notice.get("known_good") or 0) <= 0:
+            return True  # the wipe's own floor: nothing to prove
+        anchor_id = notice.get("known_good_message_id")
+        return anchor_id is not None and await self._fetch_or_none(channel, anchor_id) is not None
+
     async def _ensure_notice_visible(
         self, channel: discord.TextChannel, state: dict[str, Any]
     ) -> bool:
-        """Re-post a pending notice whose message is gone or got buried.
+        """Re-post a pending notice whose message is gone, got buried, or
+        advertises a last intact count that is gone with it.
 
         The notice is the freeze's only visible anchor and the admin's repair
         button: deleted outside the cog (a mod, a purge, automod), nothing
         would explain the freeze or lift it, and every later message would be
-        silently eaten. Returns True when a replacement was raised.
+        silently eaten. A notice whose anchor message was deleted after it was
+        raised is just as dead: its button can only refuse, so it is replaced
+        with one re-derived from the log. Returns True when a replacement was
+        raised.
         """
         notice = state.get("notice")
         if notice is None:
             return False
         message = await self._fetch_or_none(channel, notice["message_id"])
-        if message is not None and await self._notice_is_most_recent(channel, message):
+        anchor_holds = await self._notice_anchor_holds(channel, notice)
+        if (
+            message is not None
+            and anchor_holds
+            and await self._notice_is_most_recent(channel, message)
+        ):
             return False
-        await self._raise_notice(
-            channel,
-            missing_number=notice["missing_number"],
-            known_good=notice["known_good"],
-            kind=notice.get("kind", "delete"),
-            offender_message_id=notice.get("offender_message_id"),
-            offender_id=notice.get("offender_id"),
-            anchor_message_id=notice.get("known_good_message_id"),
-            anchor_author=notice.get("known_good_author"),
-        )
+        breach = {
+            "missing_number": notice["missing_number"],
+            "known_good": notice["known_good"],
+            "kind": notice.get("kind", "delete"),
+            "offender_message_id": notice.get("offender_message_id"),
+            "offender_id": notice.get("offender_id"),
+            "anchor_message_id": notice.get("known_good_message_id"),
+            "anchor_author": notice.get("known_good_author"),
+        }
+        if not anchor_holds:
+            # the anchor went with it: re-post a notice the admin can confirm
+            breach = await self._prove_breach_anchor(channel, breach)
+        await self._raise_notice(channel, **breach)
         return True
 
     async def _rebind_views(self) -> None:

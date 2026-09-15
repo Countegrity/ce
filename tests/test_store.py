@@ -284,6 +284,51 @@ async def test_sync_suffix_trim_repacks_when_file_counts_diverge(tmp_path):
     await fresh.close()
 
 
+async def test_sync_repacks_a_cache_left_ahead_of_the_file(tmp_path):
+    """A cancelled fold leaves rows in the cache that never reached the file
+    (``refresh_cache`` then re-derives the derived fields from those rows), so
+    ``sync`` may not answer "the number set is unchanged": the file is the
+    durable ledger and must receive the rows before the checkpoint claims
+    them."""
+    path = tmp_path / "ledger-1.cg"
+    store = LedgerStore(path)
+    await store.ensure_loaded()
+    await store.replace_all({1: 11, 2: 22})
+
+    store.entries[3] = 33  # the fold's ingest, cancelled before its save
+    store.refresh_cache()  # the derived fields catch up to the rows
+    await store.sync(store.entries, mask_hint=store.mask, trust_mask=True)
+
+    assert entries(store) == {1: 11, 2: 22, 3: 33}
+    assert path.stat().st_size == _HEADER_BYTES + 3 * _RECORD.size
+    reloaded = LedgerStore(path)
+    await reloaded.ensure_loaded()
+    assert entries(reloaded) == {1: 11, 2: 22, 3: 33}
+    await reloaded.close()
+
+
+async def test_append_during_a_cache_ahead_of_the_file_keeps_the_file_dense(tmp_path):
+    """A live accept that lands while the cache runs ahead of the file must
+    leave the file with one record per number: a positional append past a
+    shorter file would put the record at the wrong slot, leaving a file that
+    claims counts its rows do not hold (and a sparse gap)."""
+    path = tmp_path / "ledger-1.cg"
+    store = LedgerStore(path)
+    await store.ensure_loaded()
+    await store.replace_all({n: 100 + n for n in range(1, 6)})
+    store.entries[6] = 106  # the cancelled fold's rows, never written
+    store.entries[7] = 107
+    store.refresh_cache()
+
+    await store.append(8, 108)  # the channel's next count
+
+    assert path.stat().st_size == _HEADER_BYTES + 8 * _RECORD.size
+    reloaded = LedgerStore(path)
+    await reloaded.ensure_loaded()
+    assert entries(reloaded) == {n: 100 + n for n in range(1, 9)}
+    await reloaded.close()
+
+
 async def test_corrupt_file_is_set_aside_not_read(tmp_path):
     path = tmp_path / "ledger-1.cg"
     path.write_bytes(b"this is not a countegrity ledger")

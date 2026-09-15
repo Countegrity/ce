@@ -56,8 +56,11 @@ class LedgerStore:
     """A channel's durable ``number -> message id`` mapping plus cached view.
 
     The cache (``entries``, ``mask``, ``max_number``, ``size``) is the hot
-    path: the cog's live handlers read and mutate it in place, and every
-    mutation is mirrored to the file under the store's lock.
+    path: the cog's live handlers read and mutate it in place, and the
+    mutations reach the file when a save syncs them (``sync``), under the
+    store's lock. In between, the cache legitimately runs ahead of the file
+    (``_file_lags``): the file is the durable side then, never the cache, so
+    no write path may assume the two agree.
     """
 
     def __init__(self, path: Path) -> None:
@@ -68,6 +71,12 @@ class LedgerStore:
         self._fingerprint = 0
         self._loaded = False
         self._dense = True
+        # A cancelled or superseded fold mutates the cache without ever
+        # reaching a write, so the rows it added exist only in memory; the
+        # derived fields above then describe rows the *file* does not hold
+        # (see refresh_cache) and every write path must treat the file as the
+        # lagging side instead of assuming it matches the cache.
+        self._file_lags = False
         self._fd: Optional[int] = None
         self._lock = asyncio.Lock()
 
@@ -142,6 +151,11 @@ class LedgerStore:
         - pure appends above the current max -> one record each,
         - a pure suffix trim -> one ``ftruncate``,
         - anything else (overlap edits, mid changes) -> full rewrite.
+
+        The "nothing" case needs the *file* to hold the same rows as the
+        cache: a cache left ahead of the file (``_file_lags``) makes the mask
+        comparison meaningless, so the delta is repacked into the file
+        instead of being declared already durable.
         """
         async with self._lock:
             self._open()
@@ -154,7 +168,7 @@ class LedgerStore:
                 self._apply_replace(entries)
                 return
             new_mask = mask_hint if mask_hint is not None else mask_of_entries(entries)
-            if new_mask == self.mask:
+            if new_mask == self.mask and not self._file_lags:
                 if trust_mask or self._fingerprint == LedgerStore._fingerprint_of(entries):
                     return  # identical
                 self._apply_replace(entries)  # same numbers, changed mids
@@ -225,6 +239,11 @@ class LedgerStore:
         (accepts append ``current + 1``), so the row count passing the
         recorded max is the cheap signal; a derivation that re-numbers rows
         they already cover goes through :meth:`sync`/``_apply_replace``.
+
+        Those grown rows were never synced, so the file cannot hold them: the
+        cache is marked ahead of the file (``_file_lags``) until a write path
+        puts the rows on disk, and :meth:`sync` may not answer "already
+        durable" in the meantime.
         """
         if len(self.entries) <= self.max_number:
             return
@@ -232,6 +251,7 @@ class LedgerStore:
         self.max_number = max(self.entries) if self.entries else 0
         self._fingerprint = LedgerStore._fingerprint_of(self.entries)
         self._dense = self.max_number == len(self.entries)
+        self._file_lags = True
 
     async def close(self) -> None:
         """Flush and release the file handle."""
@@ -253,6 +273,7 @@ class LedgerStore:
         self._fingerprint = 0
         self._loaded = False
         self._dense = True
+        self._file_lags = False
 
     # ------------------------------------------------------------------ #
     # internals (always under self._lock)
@@ -292,6 +313,7 @@ class LedgerStore:
         self.max_number = max(entries) if entries else 0
         self._fingerprint = LedgerStore._fingerprint_of(entries)
         self._dense = not entries or (dense and self.max_number == len(entries))
+        self._file_lags = False  # the cache is the file: loaded from it
         self._loaded = True
 
     def _read_all(self) -> bytes:
@@ -311,10 +333,11 @@ class LedgerStore:
         return data
 
     def _append_record(self, number: int, mid: int) -> None:
-        if number in self.entries:
-            # a mid replacement cannot stay append-shaped (the on-disk row
-            # would keep the stale record while a count-based trim would cut
-            # into the wrong record): repack the file right away
+        if number in self.entries or self._file_lags:
+            # Neither can stay append-shaped: a mid replacement would keep the
+            # stale on-disk row while a count-based trim cuts into the wrong
+            # record, and an append to a lagging file would not sit at the
+            # number's slot. Repack the cache instead.
             self.entries[number] = mid
             self.mask |= 1 << number
             self.max_number = max(self.max_number, number)
@@ -391,6 +414,9 @@ class LedgerStore:
         buf = _MAGIC + b"".join(_RECORD.pack(n, m) for n, m in records)
         os.pwrite(self._fd, buf, 0)
         os.ftruncate(self._fd, len(buf))
+        # a wholesale write carries the cache's rows (its callers adopt the
+        # same rows), so the file no longer lags it
+        self._file_lags = False
 
     @staticmethod
     def _fingerprint_of(entries: dict[int, int]) -> int:
