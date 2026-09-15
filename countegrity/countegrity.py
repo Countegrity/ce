@@ -54,7 +54,6 @@ from .ledger import (
     Record,
     Verdict,
     mask_of_entries,
-    mask_range,
     parse_count,
     rebuild,
 )
@@ -1505,7 +1504,6 @@ class Countegrity(commands.Cog):
                 # count can simply be written again — no recovery involved.
                 source, offender_message = await self._breach_source(channel, state, end)
                 news = self._merge_span_state(
-                    channel,
                     state,
                     entries,
                     ledger,
@@ -1554,7 +1552,6 @@ class Countegrity(commands.Cog):
         # The section re-derived the recorded ledger: persist it (and the tip
         # fields when this is the newest section) and advance the walk.
         news = self._merge_span_state(
-            channel,
             state,
             entries,
             ledger,
@@ -1601,7 +1598,6 @@ class Countegrity(commands.Cog):
 
     def _merge_span_state(
         self,
-        channel: discord.TextChannel,
         state: dict[str, Any],
         entries: dict[int, int],
         ledger: Ledger,
@@ -1618,25 +1614,37 @@ class Countegrity(commands.Cog):
         have folded traffic beyond the recorded ``end`` (accepted by the
         replay), and a rolled-back tip drops recorded entries above it, so
         the merged span must track ``ledger.current`` for the ledger and the
-        checkpoint to stay consistent. In store mode the merged mask is
-        computed span-locally (O(span)) so ``_save_state`` can reconcile the
-        store in O(delta): a consistent span re-derives identical mids, so the
-        store write is a no-op and only the scalars reach Config.
+        checkpoint to stay consistent.
+
+        The rows are derived from the log, not the live ingest's own accepts,
+        so they must never reach the store under its hot-path trust: a span
+        whose rows all re-derive as recorded needs no store write at all, and
+        one that changed is handed over string-keyed (like the wipe and
+        rollback paths) so ``sync`` fingerprints the kept mids and repacks
+        when a derivation corrected one.
         """
         out = dict(state)
         merged: dict[int, int] = dict(entries)
+        changed = False
         span_end = max(end, ledger.current) if replace_tip else end
         for n in range(start, span_end + 1):
             mid = ledger.entries.get(n)
+            if mid == entries.get(n):
+                continue  # re-derived the recorded row unchanged
+            changed = True
             if mid is None:
                 merged.pop(n, None)
             else:
                 merged[n] = mid
         if self._store_mode():
-            span = mask_range(start, span_end)
-            store = self._store_for(channel)
-            out["ledger"] = merged
-            out["_mask"] = (store.mask & ~span) | (ledger.mask & span)
+            if changed:
+                out["ledger"] = {str(n): mid for n, mid in merged.items()}
+                out.pop("_mask", None)
+            else:
+                # the section re-derived exactly the recorded rows: the store
+                # already holds them, so there is nothing to sync
+                out.pop("ledger", None)
+                out.pop("_mask", None)
         else:
             out["ledger"] = {str(n): mid for n, mid in merged.items()}
         if replace_tip:

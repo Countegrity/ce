@@ -5,12 +5,14 @@ Red data dir) and assert on the *store file* and on Red's Config *raw* state,
 which the plain suite only reaches through ``_get_state``.
 """
 
+import os
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
 import countegrity.countegrity as cog_module
 from countegrity.countegrity import Countegrity, Tuning
+from countegrity.store import _RECORD, LedgerStore
 from tests.test_countegrity import (
     _real_history_channel,
     _scan_channel,
@@ -64,6 +66,31 @@ async def test_live_accept_keeps_config_small(config_fr, tmp_path):
         store = cog._store_for(channel)
         assert store.entries == {1: 1, 2: 2}
         assert path.stat().st_size == 4 + 2 * 16  # header + one record per count
+
+
+async def test_live_accept_appends_one_record(config_fr, tmp_path, monkeypatch):
+    """A live accept is a single 16-byte store append: the ledger is adopted by
+    reference, so by save time the accepted number is already in the cache and
+    a cache-blind append path would repack the whole file on every count."""
+    channel, _guild = make_channel()
+    async with store_cog(config_fr, tmp_path) as cog:
+        await enable_channel(cog, channel)
+        await cog._handle_message(make_message(channel, "1", 100, 1))
+        path = _store_path_for(tmp_path, channel.id)
+        size = path.stat().st_size
+
+        writes = []
+        real_pwrite = os.pwrite
+
+        def spy(fd, data, offset):
+            writes.append(len(data))
+            return real_pwrite(fd, data, offset)
+
+        monkeypatch.setattr(os, "pwrite", spy)
+        await cog._handle_message(make_message(channel, "2", 101, 2))
+
+        assert path.stat().st_size == size + _RECORD.size  # grew by one record
+        assert writes == [_RECORD.size]  # and nothing but that record was written
 
 
 async def test_restart_reloads_ledger_from_the_store(config_fr, tmp_path):
@@ -260,6 +287,44 @@ async def test_sweep_verify_does_not_rewrite_a_consistent_store(config_fr, tmp_p
         assert path.stat().st_size == size_before  # consistent: no store write
         store = cog._store_for(channel)
         assert store.entries == {1: 1, 2: 2, 3: 3, 4: 4}
+
+
+async def test_sweep_repairs_a_message_id_the_log_no_longer_proves(config_fr, tmp_path):
+    """A recorded row pointing at the wrong message is a breach only the sweep
+    can fix: its replay re-derives the mids, so the row must be corrected and
+    repacked. Left alone, the delete/edit handlers key off a message that is
+    not the count, so a real breach of that count goes unnoticed."""
+    channel, _guild = make_channel()
+    async with store_cog(config_fr, tmp_path) as cog:
+        # the log proves count 2 is message 25; the checkpoint still says 20
+        await seed(
+            cog,
+            channel,
+            current=3,
+            last_message_id=30,
+            last_author=100,
+            ledger={1: 10, 2: 20, 3: 30},
+        )
+        _real_history_channel(channel, [rec(10, "1", 100), rec(25, "2", 101), rec(30, "3", 100)])
+        fetch_map(
+            channel,
+            {
+                10: make_message(channel, "1", 100, 10),
+                25: make_message(channel, "2", 101, 25),
+                30: make_message(channel, "3", 100, 30),
+            },
+        )
+        await cog._audit_section(channel, await cog._get_state_fast(channel))
+
+        store = cog._store_for(channel)
+        assert store.entries == {1: 10, 2: 25, 3: 30}
+        state = await cog._get_state(channel)
+        assert state["ledger"] == {"1": 10, "2": 25, "3": 30}
+        # the repair is durable, not just cached
+        reloaded = LedgerStore(store.path)
+        await reloaded.ensure_loaded()
+        assert reloaded.entries == {1: 10, 2: 25, 3: 30}
+        await reloaded.close()
 
 
 # catch-up rate-limit regression: the fold ingests from the store cache

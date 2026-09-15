@@ -81,6 +81,35 @@ async def test_sync_appends_only_the_delta(tmp_path):
     assert path.stat().st_size == size + 2 * _RECORD.size  # two records, not a rewrite
 
 
+async def test_sync_append_over_an_adopted_cache_is_one_record(tmp_path, monkeypatch):
+    """The cog's live accept adopts the store cache and mutates it in place
+    (``Ledger._accept``), so by the time ``sync`` runs the new number is
+    already in ``entries``. The pure-append path must still write one 16-byte
+    record: a cache-blind append rewrites the whole file per count."""
+    path = tmp_path / "ledger-1.cg"
+    store = LedgerStore(path)
+    await store.ensure_loaded()
+    await store.replace_all({1: 11, 2: 22, 3: 33})
+    size = path.stat().st_size
+
+    writes = []
+    real_pwrite = os.pwrite
+
+    def spy(fd, data, offset):
+        writes.append(len(data))
+        return real_pwrite(fd, data, offset)
+
+    monkeypatch.setattr(os, "pwrite", spy)
+    # the adopted cache already carries the accept; the ledger's mask (the
+    # sync's ``mask_hint``) is ahead of the store's cached mask
+    store.entries[4] = 44
+    await store.sync(store.entries, mask_hint=store.mask | (1 << 4), trust_mask=True)
+
+    assert entries(store) == {1: 11, 2: 22, 3: 33, 4: 44}
+    assert path.stat().st_size == size + _RECORD.size  # one append
+    assert writes == [_RECORD.size]  # nothing was repacked
+
+
 async def test_sync_untrusted_append_over_changed_mids_repacks(tmp_path):
     path = tmp_path / "ledger-1.cg"
     store = LedgerStore(path)

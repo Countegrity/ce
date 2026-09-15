@@ -165,10 +165,15 @@ class LedgerStore:
             new_max = max(entries) if entries else 0
             if removals == 0 and additions and not additions & ((1 << (max_n + 1)) - 1):
                 # only new numbers above the old max: append each -- but only
-                # when the kept rows are actually unchanged. A caller that has
-                # not vouched for them (``trust_mask``) may have rewritten a
-                # mid below the max, which the mask alone cannot see; the
-                # shared prefix is fingerprinted first, like the same-mask case
+                # when the kept rows are actually unchanged and the file holds
+                # exactly the cached ones (no redundant trailing record for an
+                # append to land behind). A caller that has not vouched for the
+                # rows (``trust_mask``) may have rewritten a mid below the max,
+                # which the mask alone cannot see; the shared prefix is
+                # fingerprinted first, like the same-mask case
+                if not self._file_shape_matches():
+                    self._apply_replace(entries)
+                    return
                 if not trust_mask and not self._prefix_unchanged(entries):
                     self._apply_replace(entries)
                     return
@@ -177,7 +182,7 @@ class LedgerStore:
                     if mid is None:
                         self._apply_replace(entries)  # the hint lied: repack
                         return
-                    self._append_record(n, mid)
+                    self._append_new_record(n, mid)
                 return
             if additions == 0 and removals and not removals & ((1 << (new_max + 1)) - 1):
                 # only a suffix above the new max: trim once, then repack if
@@ -292,6 +297,16 @@ class LedgerStore:
             self._dense = self.max_number == len(self.entries)
             self._fingerprint = LedgerStore._fingerprint_of(self.entries)
             return
+        self._append_new_record(number, mid)
+
+    def _append_new_record(self, number: int, mid: int) -> None:
+        """Append one record at the file's end; *number* must be unrecorded.
+
+        The live accept path (the ledger mutating an adopted cache in place)
+        leaves the store's cache already holding the row, so the caller proves
+        the number is new and only the durable record is missing -- that is
+        what makes an accept a single 16-byte write.
+        """
         offset = os.fstat(self._fd).st_size
         os.pwrite(self._fd, _RECORD.pack(number, mid), offset)
         self._fingerprint ^= _fold(number, mid)
