@@ -29,7 +29,7 @@ import io
 import logging
 import time
 from collections import Counter
-from collections.abc import Coroutine, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -54,6 +54,7 @@ from .ledger import (
     Record,
     Verdict,
     mask_of_entries,
+    mask_range,
     parse_count,
     rebuild,
 )
@@ -396,9 +397,13 @@ class Countegrity(commands.Cog):
 
         A healthy ledger is exactly the numbers ``1..current``: an accepted
         count is always ``current + 1``, so no number at or below the tip is
-        ever absent. A recorded count whose rows are fewer, sparse, or missing
-        the tip is a lost ledger (a corrupted or missing store file), which the
-        sweep cannot cross and must re-derive from the channel log instead.
+        ever absent. The store cache is the live path's ledger and a cancelled
+        or superseded fold leaves it ahead of the durable scalars until a save
+        syncs them (``_live_ledger``, ``refresh_cache``), so rows *above*
+        ``current`` are routine and prove nothing either way; only a number at
+        or below the tip that is missing from the rows is a lost ledger (a
+        corrupted or missing store file), which the sweep cannot cross and must
+        re-derive from the channel log instead.
         """
         try:
             current = int(state.get("current", 0))
@@ -406,12 +411,9 @@ class Countegrity(commands.Cog):
             return False
         if current <= 0:
             return False
-        entries = self._entries_of(state)
-        return (
-            len(entries) != current
-            or max(entries, default=0) != current
-            or min(entries, default=0) != 1
-        )
+        covered = mask_of_entries(self._entries_of(state))
+        recorded = mask_range(1, current)
+        return covered & recorded != recorded
 
     @staticmethod
     def _record_from_message(message: discord.Message) -> Record:
@@ -554,6 +556,26 @@ class Countegrity(commands.Cog):
         else:
             new_state["ledger"] = {str(n): mid for n, mid in ledger.entries.items()}
         return new_state
+
+    def _mark_sections_verified(self, state: dict[str, Any], current: int) -> None:
+        """Stamp every section an enable scan just re-derived as fresh.
+
+        The takeover replays the log from the channel start, so every section
+        covering ``1..current`` was verified by that read; recording it keeps
+        the sweep from re-reading the same log for nothing within the freshness
+        window. Only a scan that read the whole log calls this: a truncated
+        scan proves nothing above its cap.
+        """
+        if current < 1:
+            return
+        size = self.tuning.audit_section_size
+        audit = dict(state.get("audit") or {})
+        sections = dict(audit.get("sections") or {})
+        stamp = _now_iso()
+        for index in range((current - 1) // size + 1):
+            sections[str(index)] = stamp
+        audit["sections"] = sections
+        state["audit"] = audit
 
     async def _get_state(self, channel: discord.TextChannel) -> Optional[dict[str, Any]]:
         """The channel state with the ledger as a string-keyed mapping (the
@@ -759,7 +781,13 @@ class Countegrity(commands.Cog):
             number = next((n for n, mid in entries.items() if mid == payload.message_id), None)
             if number is None:
                 return
-            if number == int(state.get("current", 0)):
+            # Judge the tip against the same checkpoint the live path uses: the
+            # durable scalars can lag the store cache after a cancelled or
+            # superseded fold, and a deleted *visible* tip must roll back, not
+            # freeze the channel behind a repair notice.
+            ledger = await self._live_ledger(channel, state)
+            tip = ledger.current if ledger is not None else int(state.get("current", 0))
+            if number == tip:
                 await self._drop_deleted_tip(channel, state, number)
                 return
             self._queue_repair_notice(
@@ -795,6 +823,11 @@ class Countegrity(commands.Cog):
             state = await self._get_state(channel)
             if state is None:
                 return
+            # The live checkpoint, not the (possibly lagging) durable scalar:
+            # the store cache may hold counts a cancelled/superseded fold never
+            # saved, and an edited *visible* tip must auto-enforce, not freeze.
+            ledger = await self._live_ledger(channel, state)
+            tip = ledger.current if ledger is not None else int(state.get("current", 0))
             notice = state.get("notice")
             if notice is not None and notice.get("offender_message_id") == payload.message_id:
                 # The noticed message was edited again: restored to a valid
@@ -804,7 +837,7 @@ class Countegrity(commands.Cog):
                     return
                 # A still-broken edit at the tip is auto-enforced (the count
                 # rolls back), which also resolves the stale notice.
-                if notice.get("missing_number") == int(state.get("current", 0)):
+                if notice.get("missing_number") == tip:
                     message = await self._fetch_or_none(channel, payload.message_id)
                     if message is not None:
                         await self._delete_message(message)
@@ -836,7 +869,7 @@ class Countegrity(commands.Cog):
             record = self._record_from_message(message)
             if self._is_count_record(record, number):
                 return  # still the same count, nothing else attached
-            if number == int(state.get("current", 0)):
+            if number == tip:
                 # The tip no longer reads as its count; deleting it is
                 # automatic enforcement, not a breach: it leaves no hole and
                 # the count can simply be written again. Like any other
@@ -1595,6 +1628,7 @@ class Countegrity(commands.Cog):
             page_cap=read_pages,
             stop_after=stop_after,
             stop_above=end if end < current else None,
+            recorded=entries,
         )
         if not records:
             return False
@@ -1807,6 +1841,7 @@ class Countegrity(commands.Cog):
         page_cap: int,
         stop_after: Optional[int] = None,
         stop_above: Optional[int] = None,
+        recorded: Optional[Mapping[int, int]] = None,
     ) -> tuple[list[Record], bool]:
         """Fetch up to ``page_cap * 100`` records oldest-first after *after*
         (or the channel start); `(records, truncated)`. When *stop_after* is
@@ -1816,15 +1851,22 @@ class Countegrity(commands.Cog):
         cap.
 
         When *stop_above* is given (a deep section's last number), the read
-        also stops at the first *user* record that parses to a count above
-        it. A deleted top count would otherwise never hit *stop_after* and
-        the read would chase the newer log until the cap parked the walk
-        forever. Stopping is safe because the recorded ledger is dense below
-        the tip: a user count above the span can only sit after the span's
-        own records, so seeing one proves the whole span was read and a
-        recorded count absent from it is a real hole, not a truncation
-        artifact (bot/webhook records never trigger it -- a bot can post any
-        number at any time).
+        also stops at the first *recorded* user count above it (``recorded``
+        is the ledger the number must belong to, with its message id). A
+        deleted top count would otherwise never hit *stop_after* and the read
+        would chase the newer log until the cap parked the walk forever. The
+        stop proves the span was covered because message ids are chronological
+        and the recorded ledger is dense below the tip: the recorded count
+        above the span sits after every *present* span count, so a recorded
+        count absent from the read is a real hole, not a truncation artifact.
+
+        An arbitrary *off-sequence* number above the span (a stray message the
+        bot could not delete, which parses to some huge count) must not stop
+        the read: it backs no ledger row, so it can sit anywhere -- even before
+        the span's own counts -- and stopping there would report the counts it
+        hid as edited. Only a number that is actually recorded above the span
+        counts as proof. Bot/webhook records never trigger the stop (a bot can
+        post any number at any time).
 
         ``truncated`` means the range held *more* than the cap, not that the
         read filled it: a dense sweep section of exactly ``cap`` records (the
@@ -1853,17 +1895,25 @@ class Countegrity(commands.Cog):
                 records.append(record)
                 if stop_after is not None and message.id == stop_after:
                     break  # the section's span is fully covered
-                # A user count beyond the span proves the span is fully covered
-                # (the ledger is dense below the tip): stop and let the replay
-                # surface a recorded count below it that never appeared -- a
-                # real hole, not a truncation artifact. Bot records never
-                # trigger it: a bot can post any number at any time.
+                # A *recorded* user count beyond the span proves the span is
+                # fully covered (message ids are chronological, the ledger is
+                # dense below the tip): stop and let the replay surface a
+                # recorded count below it that never appeared -- a real hole,
+                # not a truncation artifact. An off-sequence number that backs
+                # no ledger row (a stray the bot could not delete) is ignored:
+                # it can sit before the span's own counts and would otherwise
+                # stop the read short. Bot records never trigger it: a bot can
+                # post any number at any time.
                 number = (
                     None
                     if stop_above is None or record.is_bot or record.webhook_id is not None
                     else parse_count(record.content)
                 )
-                if number is not None and number > stop_above:
+                if (
+                    number is not None
+                    and number > stop_above
+                    and (recorded is None or recorded.get(number) == message.id)
+                ):
                     break
                 if len(records) % 100 == 0:
                     await asyncio.sleep(self.tuning.history_page_sleep_seconds)
@@ -2480,10 +2530,27 @@ class Countegrity(commands.Cog):
         the caller (``count_setchannel``) before live counting resumes.
         """
         page_cap = self.tuning.enable_page_cap
-        records, _truncated = await self._read_history(channel, after=None, page_cap=page_cap)
+        records, truncated = await self._read_history(channel, after=None, page_cap=page_cap)
         user_records = [r for r in records if not (r.is_bot or r.webhook_id is not None)]
         if not user_records:
-            # Empty channel (or bot messages only): enables fresh.
+            if truncated:
+                # The read failed or was cut off, so the log is unknown, not
+                # empty: recording an empty checkpoint here (current=0 with no
+                # last_message_id) is unrecoverable -- no fold can anchor on it
+                # and the sweep skips a channel at count 0 -- so every real
+                # count would be deleted as a gap jump. Refuse and let the
+                # admin retry.
+                return (
+                    None,
+                    (
+                        f"Counting is not enabled in {channel.mention}: the channel log "
+                        "could not be fully read, so it cannot be validated. Nothing was "
+                        "changed; run this command again."
+                    ),
+                    [],
+                    False,
+                )
+            # Empty channel (or bot messages only, fully read): enables fresh.
             return self._new_state(), None, [], False
         clean = rebuild(records)
         permissive = rebuild(records, allow_same_before=None)
@@ -2504,6 +2571,11 @@ class Countegrity(commands.Cog):
                 state["ledger"] = {str(n): mid for n, mid in state["ledger"].items()}
             if auto_threshold:
                 state["allow_same_before"] = ledger.current
+            if not truncated:
+                # The scan read the whole log, so the sections covering it are
+                # freshly derived; a truncated scan proves nothing above its
+                # cap, so it records no freshness.
+                self._mark_sections_verified(state, ledger.current)
             return state, None, [], auto_threshold
         return (
             None,
