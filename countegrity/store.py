@@ -208,6 +208,31 @@ class LedgerStore:
             if self._fd is not None:
                 self._load()
 
+    def refresh_cache(self) -> None:
+        """Re-derive the cache's derived fields from the rows, when they lag.
+
+        An adopted ledger (the live, fold and audit paths) appends accepted
+        counts straight into ``entries``; ``mask``, ``max_number`` and the
+        fingerprint catch up only when a save syncs them, so a scan that never
+        reaches its save (a superseded catch-up is cancelled at exactly that
+        point) leaves the derived fields behind the rows they describe and the
+        live path would judge counts against a tip the cache already passed.
+        The fields describe the cache, not the file, which is reconciled by
+        :meth:`sync` (the file's own shape is read from the descriptor, never
+        assumed from here).
+
+        Growth is the only way an in-place ledger mutation moves the rows
+        (accepts append ``current + 1``), so the row count passing the
+        recorded max is the cheap signal; a derivation that re-numbers rows
+        they already cover goes through :meth:`sync`/``_apply_replace``.
+        """
+        if len(self.entries) <= self.max_number:
+            return
+        self.mask = mask_of_entries(self.entries)
+        self.max_number = max(self.entries) if self.entries else 0
+        self._fingerprint = LedgerStore._fingerprint_of(self.entries)
+        self._dense = self.max_number == len(self.entries)
+
     async def close(self) -> None:
         """Flush and release the file handle."""
         async with self._lock:

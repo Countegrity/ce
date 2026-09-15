@@ -22,6 +22,10 @@ is the bug report. The numbers match the audit findings.
    ``_fold_tail``, which deletes violations on sight).
 4. A runtime loss of the Message Content intent (only checked at enable) turns
    every count into empty content, so the live handler deletes the channel.
+5. The deletion of a pending repair notice's own message reaches
+   ``on_raw_message_delete`` as an ordinary delete event whose id matches no
+   ledger row, so it is passed over: the only thing that re-posts the notice
+   is the next audit pass, leaving up to a full pass of silent freeze.
 
 The audit's remaining notes -- the harsh freeze/truncation policy and the
 per-event whole-ledger work at very large counts -- are a design choice and a
@@ -33,7 +37,8 @@ cache/checkpoint consistency the handlers rely on, not about any lock.
 """
 
 import asyncio
-from unittest.mock import AsyncMock
+from dataclasses import replace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -43,13 +48,16 @@ from tests.test_countegrity import (
     _real_history_channel,
     cog_with,
     enable_channel,
+    fetch_map,
     fetch_none,
     make_bot,
     make_channel,
     make_delete_notice,
+    make_edit_payload,
     make_message,
     rec,
     seed_upto,
+    standup_notice,
 )
 
 
@@ -83,9 +91,11 @@ async def _takeover(cog, channel, log):
 
 async def test_lost_pending_repair_notice_does_not_freeze_silently(cc):
     """A pending repair notice is the channel's anchor and its only explanation
-    for the freeze. If that message is deleted (mod, purge, automod), nothing
-    re-posts or clears the notice, so every later message is eaten forever."""
+    for the freeze. If that message is deleted (mod, purge, automod), the sweep
+    must re-post it: the freeze itself is the deliberate policy, but it must
+    never be silent (no notice to explain it, no repair button to lift it)."""
     cog, channel = cc
+    notice = standup_notice(channel)  # the re-posted notice resolves to this
     await seed_upto(cog, channel, 5, last_message_id=5)
     state = await cog._get_state(channel)
     state["notice"] = make_delete_notice(900, 3, known_good=2, known_good_message_id=2)
@@ -99,11 +109,18 @@ async def test_lost_pending_repair_notice_does_not_freeze_silently(cc):
     for _ in range(3):  # the sweep bails out early while a notice is set
         await cog._audit_channel(channel)
 
-    assert channel.send.await_count or not valid.delete.await_count, (
-        "the pending repair notice's message is gone, yet the channel deleted "
-        "the new count and posted nothing: the freeze is silent and permanent "
-        "(nothing re-posts the notice or lifts the freeze)"
+    assert channel.send.await_count, (
+        "the pending repair notice's message is gone, yet the sweep posted "
+        "nothing: the freeze is silent (no notice explains it and its repair "
+        "button is unreachable) and every later message is eaten"
     )
+    state = await cog._get_state(channel)
+    assert state["notice"]["message_id"] == notice.id  # anchored on the live notice
+    assert state["notice"]["missing_number"] == 3
+    assert state["notice"]["known_good"] == 2
+    # the freeze holds (deliberate policy): the new count is still held back,
+    # it is just no longer unexplained
+    valid.delete.assert_awaited_once()
 
 
 # --------------------------------------------------------------------------- #
@@ -262,3 +279,48 @@ async def test_lost_message_content_intent_does_not_delete_counts(config_fr):
             "the Message Content intent was lost at runtime, so content arrives "
             "empty; the cog deleted the count instead of standing down"
         )
+
+
+# --------------------------------------------------------------------------- #
+# 5. the notice's own message deleted while its notice is pending
+# --------------------------------------------------------------------------- #
+
+
+async def test_deleting_the_pending_notice_reposts_it(cc):
+    """The notice message is the freeze's only visible anchor and the admin's
+    repair button, so losing it must be repaired on the spot.
+
+    Its deletion arrives as an ordinary delete event whose id matches no
+    ledger row, so ``on_raw_message_delete`` passes over it and the only
+    thing that ever re-posts the notice is the audit pass -- up to a full
+    ``audit_pass_interval_seconds`` (ten minutes) of silent freeze in which
+    every count posted is deleted with nothing explaining why.
+    """
+    cog, channel = cc
+    cog.tuning = replace(cog.tuning, repair_notice_debounce_seconds=0.0)
+    cog.bot.get_channel = MagicMock(return_value=channel)
+    cog.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
+    notice = standup_notice(channel)
+    await seed_upto(cog, channel, 5, last_message_id=5)
+    state = await cog._get_state(channel)
+    state["notice"] = make_delete_notice(900, 3, known_good=2, known_good_message_id=2)
+    await cog._save_state(channel, state)
+    # the notice (900) is gone; the anchor it names is still there
+    fetch_map(channel, {notice.id: notice, 2: make_message(channel, "2", 100, 2)})
+
+    await cog.on_raw_message_delete(make_edit_payload(channel.id, 900))
+    # a queued re-post would come from a debounced task; a direct one has
+    # already happened by now
+    queued = cog._repair_notices.get(channel.id)
+    if queued is not None:
+        await queued
+
+    assert channel.send.await_count, (
+        "the pending repair notice's own message was deleted and the delete "
+        "handler passed over it (900 matches no ledger row), so nothing "
+        "re-posts the notice until the next audit pass: the freeze stays "
+        "silent for up to a full pass, eating every count in the meantime"
+    )
+    state = await cog._get_state(channel)
+    assert state["notice"]["message_id"] == notice.id  # anchored on the live notice
+    assert state["notice"]["missing_number"] == 3  # the same breach, still repairable
