@@ -22,9 +22,12 @@ Correctness rests on the prefix being exact, which holds because:
 A section is verified as *consistent* when every number the checkpoint
 recorded in it re-derives to the same message id; a number it recorded but
 the replay lost is a breach (its message was deleted, or edited until it no
-longer reads as its count). Violations the replay classifies are only
-deletable when they back no recorded ledger row (the same deletion gate the
-whole-log scan always used), so a partial read can never delete a count.
+longer reads as its count). A recorded count only the author lock rejects is
+not a breach: the row is proof the live path accepted it (with the lock left
+open, as it does when it cannot read the tip author), so the replay re-derives
+it from that row. Violations the replay classifies are only deletable when
+they back no recorded ledger row (the same deletion gate the whole-log scan
+always used), so a partial read can never delete a count.
 """
 
 from __future__ import annotations
@@ -33,7 +36,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Optional
 
-from .ledger import ACCEPTED, Ledger, Record, Verdict, mask_bits, mask_of_entries, mask_range
+from .ledger import (
+    ACCEPTED,
+    SAME_AUTHOR,
+    Ledger,
+    Record,
+    Verdict,
+    mask_bits,
+    mask_of_entries,
+    mask_range,
+)
 
 __all__ = ["next_section", "replay_section", "span_missing"]
 
@@ -92,6 +104,11 @@ def replay_section(
     Records that replay as ACCEPTED advance the derived ledger; violations
     are returned for the caller's deletion gate. Records from bots/webhooks
     are ignored, exactly as when the log is built live.
+
+    A record that is the message the checkpoint recorded for the number the
+    sequence is waiting for is accepted even when only the author lock rejects
+    it (see the loop below): the checkpoint proves that count was accepted, so
+    the section must re-derive it rather than report a false breach.
     """
     prefix = {n: mid for n, mid in persisted_entries.items() if n < start}
     ledger = Ledger(
@@ -104,6 +121,18 @@ def replay_section(
     for record in records:
         verdict = ledger.ingest(record)
         if verdict.kind == ACCEPTED:
+            continue
+        if (
+            verdict.kind == SAME_AUTHOR
+            and persisted_entries.get(verdict.number) == record.message_id
+        ):
+            # The record is the message the checkpoint recorded for the number
+            # the sequence is waiting for, so the count was accepted live --
+            # with the author lock open, which the live path does when it
+            # cannot read the tip author (it stores no authors). Re-litigating
+            # rule 4 here would report a recorded count as a breach whose
+            # message reads exactly as its count; the row is the proof instead.
+            ledger.accept_recorded(record, verdict.number)
             continue
         if verdict.is_violation:
             violations.append((record, verdict))

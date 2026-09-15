@@ -254,6 +254,18 @@ class Ledger:
         self._accept(record, number)
         return Verdict(ACCEPTED, number=number)
 
+    def accept_recorded(self, record: Record, number: int) -> None:
+        """Accept *record* as count *number* on the strength of a recorded row.
+
+        The author lock is the one rule whose outcome depends on state the
+        checkpoint does not store (the author of the count below), so the live
+        path may accept a same-author count with the lock left open and record
+        it; re-litigating that accept would report a recorded count as a breach
+        it is not. Callers pass the number this ledger is waiting for, and only
+        after checking the row really is this message.
+        """
+        self._accept(record, number)
+
     def _accept(self, record: Record, number: int) -> None:
         self.current = number
         self.last_author = record.author_id

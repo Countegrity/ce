@@ -766,38 +766,63 @@ class Countegrity(commands.Cog):
         if channel.id in self._repairing:
             return  # mid-wipe: these deletions are ours
         async with self._lock_for(channel.id):
-            state = await self._get_state(channel)
-            if state is None:
-                return
-            notice = state.get("notice")
-            if notice is not None and notice.get("message_id") == payload.message_id:
-                # The pending repair notice's own message was deleted (a mod,
-                # a purge, automod). Its id matches no ledger row, so it would
-                # otherwise be passed over and the freeze would stay silent
-                # until the next audit pass: re-post it on the spot.
-                await self._ensure_notice_visible(channel, state)
-                return
-            entries = self._entries_of(state)
-            number = next((n for n, mid in entries.items() if mid == payload.message_id), None)
-            if number is None:
-                return
-            # Judge the tip against the same checkpoint the live path uses: the
-            # durable scalars can lag the store cache after a cancelled or
-            # superseded fold, and a deleted *visible* tip must roll back, not
-            # freeze the channel behind a repair notice.
-            ledger = await self._live_ledger(channel, state)
-            tip = ledger.current if ledger is not None else int(state.get("current", 0))
-            if number == tip:
-                await self._drop_deleted_tip(channel, state, number)
-                return
-            self._queue_repair_notice(
-                channel,
-                {
-                    "missing_number": number,
-                    "known_good": number - 1,
-                    "anchor_message_id": entries.get(number - 1),
-                },
-            )
+            await self._handle_deleted_message(channel, payload.message_id)
+
+    @commands.Cog.listener("on_raw_bulk_message_delete")
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        """A batch delete is only ever reported here, one event for many ids.
+
+        discord.py dispatches ``on_raw_message_delete`` per message for single
+        deletions only; a mod's multi-select, a purge by another bot and
+        ``[p]cleanup`` all arrive as one bulk event. Ignoring it would leave a
+        purged tip unrepaired: the checkpoint keeps claiming counts whose
+        messages are gone, and the users' real next count is deleted as a
+        duplicate. Newest-first, so a purged suffix rolls back exactly like the
+        same deletions arriving one at a time.
+        """
+        channel = await self._event_channel(payload.channel_id)
+        if channel is None:
+            return
+        if channel.id in self._repairing:
+            return  # mid-wipe: these deletions are ours
+        async with self._lock_for(channel.id):
+            for message_id in sorted(payload.message_ids, reverse=True):
+                await self._handle_deleted_message(channel, message_id)
+
+    async def _handle_deleted_message(self, channel: discord.TextChannel, message_id: int) -> None:
+        """Reconcile the checkpoint with one deleted message (lock held)."""
+        state = await self._get_state(channel)
+        if state is None:
+            return
+        notice = state.get("notice")
+        if notice is not None and notice.get("message_id") == message_id:
+            # The pending repair notice's own message was deleted (a mod,
+            # a purge, automod). Its id matches no ledger row, so it would
+            # otherwise be passed over and the freeze would stay silent
+            # until the next audit pass: re-post it on the spot.
+            await self._ensure_notice_visible(channel, state)
+            return
+        entries = self._entries_of(state)
+        number = next((n for n, mid in entries.items() if mid == message_id), None)
+        if number is None:
+            return
+        # Judge the tip against the same checkpoint the live path uses: the
+        # durable scalars can lag the store cache after a cancelled or
+        # superseded fold, and a deleted *visible* tip must roll back, not
+        # freeze the channel behind a repair notice.
+        ledger = await self._live_ledger(channel, state)
+        tip = ledger.current if ledger is not None else int(state.get("current", 0))
+        if number == tip:
+            await self._drop_deleted_tip(channel, state, number)
+            return
+        self._queue_repair_notice(
+            channel,
+            {
+                "missing_number": number,
+                "known_good": number - 1,
+                "anchor_message_id": entries.get(number - 1),
+            },
+        )
 
     @commands.Cog.listener("on_raw_message_edit")
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
@@ -1465,44 +1490,51 @@ class Countegrity(commands.Cog):
         A log that cannot be re-derived (a count deleted after the ledger was
         lost) is never guessed at: the admin repair notice is raised for the
         first unprovable count so the normal hole flow resolves it, again
-        deleting nothing.
+        deleting nothing. The derivation is compared against the *checkpoint*,
+        not against the highest number anywhere in the log: a stray
+        off-sequence message backs no ledger row (it is a rule-3 violation for
+        the sweep's deletion gate), so reading it as a hole would freeze an
+        intact channel on a repair that deletes every real count above the
+        checkpoint.
         """
         records, truncated = await self._read_history(
             channel, after=None, page_cap=self.tuning.enable_page_cap
         )
-        highest = 0
-        for record in records:
-            if record.is_bot or record.webhook_id is not None:
-                continue
-            number = parse_count(record.content or "")
-            if number is not None and number > highest:
-                highest = number
-        if highest == 0 and truncated:
-            return  # a failed or partial read proves nothing: retry next pass
         try:
             stored_limit = int(state.get("allow_same_before", 0))
+            recorded = int(state.get("current", 0))
         except (TypeError, ValueError):
             stored_limit = 0
+            recorded = 0
         strict = rebuild(records, allow_same_before=stored_limit)
         permissive = rebuild(records, allow_same_before=None)
         reach = permissive.ledger.current
-        if reach != highest:
-            # The log's own newest count sits above the sequence it proves: a
-            # count is missing. Freeze for the admin repair rather than
-            # deleting counts that back no ledger (there is no ledger left).
-            log.warning(
-                "unprovable checkpoint in %s: the log has a hole at %d",
-                channel.id,
-                reach + 1,
-            )
-            await self._raise_notice(
-                channel,
-                missing_number=reach + 1,
-                known_good=reach,
-                anchor_message_id=permissive.ledger.entries.get(reach),
-            )
-            return
-        if strict.ledger.current == highest:
+        if reach < recorded:
+            if truncated:
+                return  # a failed or partial read proves nothing: retry next pass
+            if reach + 1 < recorded:
+                # More than the recorded tip went missing: the hole sits below
+                # the tip (the counts above it still exist, or the checkpoint
+                # would not claim them), so it is repaired by the admin's
+                # truncation. Freeze for that repair rather than deleting
+                # counts that back no ledger (there is no ledger left).
+                log.warning(
+                    "unprovable checkpoint in %s: the log proves only %d of %d",
+                    channel.id,
+                    reach,
+                    recorded,
+                )
+                await self._raise_notice(
+                    channel,
+                    missing_number=reach + 1,
+                    known_good=reach,
+                    anchor_message_id=permissive.ledger.entries.get(reach),
+                )
+                return
+            # Exactly the recorded tip is unproven: it leaves no hole (nothing
+            # above it survives to depend on it), so the derivation below it is
+            # adopted and that count can simply be written again.
+        if strict.ledger.current == reach:
             ledger, limit = strict.ledger, stored_limit
         else:
             # Historical same-author increments (a lenient-bot log): keep them
@@ -1566,7 +1598,12 @@ class Countegrity(commands.Cog):
         count is unproven the checkpoint rolls back to the derivation instead
         of raising a repair notice: a deleted tip silently, an edited tip
         (whose broken message is deleted as enforcement) with the same
-        transient notice as other automatic enforcement.
+        transient notice as other automatic enforcement. A complete but empty
+        read is conclusive (only a failed or partial one is truncated), so a
+        span that really holds nothing is resolved the same way rather than
+        parking the walk; and a hole below the section -- a gone anchor -- is
+        located from the log first, so the notice's last intact count is one
+        whose message still exists.
         """
         read_pages = self.tuning.audit_read_pages if read_pages is None else read_pages
         entries = self._entries_of(state)
@@ -1607,13 +1644,23 @@ class Countegrity(commands.Cog):
         if anchor_mid is not None:
             anchor = await self._fetch_or_none(channel, anchor_mid)
             if anchor is None:
-                # The anchor count's message is gone: a real hole right below
-                # the section, which must be repaired before sweeping past it.
+                # The anchor count's message is gone: a hole at or below the
+                # section, which must be repaired before sweeping past it. The
+                # notice may only advertise a last intact count whose message
+                # still exists (the admin's confirm refuses any other, and a
+                # fresh scan would raise the identical notice: a purge across
+                # the section boundary would freeze the channel with no exit),
+                # so the hole is located from the log first.
+                known_good = await self._last_intact_below(
+                    channel, state, anchor_number, read_pages=read_pages
+                )
+                if known_good is None:
+                    return False  # a partial read proves nothing: retry later
                 await self._raise_notice(
                     channel,
-                    missing_number=anchor_number,
-                    known_good=anchor_number - 1,
-                    anchor_message_id=entries.get(anchor_number - 1),
+                    missing_number=known_good + 1,
+                    known_good=known_good,
+                    anchor_message_id=entries.get(known_good) if known_good > 0 else None,
                 )
                 return False
             last_author = anchor.author.id
@@ -1630,8 +1677,15 @@ class Countegrity(commands.Cog):
             stop_above=end if end < current else None,
             recorded=entries,
         )
-        if not records:
-            return False
+        if truncated and not records:
+            return False  # a failed or partial read proves nothing: retry later
+        # An empty read that was not truncated is conclusive: ``_read_history``
+        # marks a failed or partial read truncated, so nothing after the anchor
+        # means the span really holds nothing. Every recorded count in it is
+        # then a breach, which the branches below resolve (a silent rollback
+        # when they are all at the tip, else the repair notice). The anchor is
+        # then the channel's newest message, so it carries the tip id.
+        newest_message_id = records[-1].message_id if records else anchor_mid
         ledger, violations = replay_section(
             entries,
             start,
@@ -1670,7 +1724,7 @@ class Countegrity(commands.Cog):
                     start,
                     end,
                     replace_tip=True,
-                    last_message_id=records[-1].message_id,
+                    last_message_id=newest_message_id,
                 )
                 await self._advance_audit(channel, state, audit, step, news=news)
                 # The edited tip's message no longer backs a ledger entry, so
@@ -1718,7 +1772,7 @@ class Countegrity(commands.Cog):
             start,
             end,
             replace_tip=end == current,
-            last_message_id=records[-1].message_id if end == current else None,
+            last_message_id=newest_message_id if end == current else None,
         )
         return await self._advance_audit(channel, state, audit, step, news=news)
 
@@ -1832,6 +1886,50 @@ class Countegrity(commands.Cog):
         if message is None:
             return "delete", None
         return "edit", message
+
+    async def _last_intact_below(
+        self,
+        channel: discord.TextChannel,
+        state: dict[str, Any],
+        hole_number: int,
+        *,
+        read_pages: int,
+    ) -> Optional[int]:
+        """The highest recorded count below *hole_number* whose message exists.
+
+        The anchor count's message is gone, so the hole sits at or below it;
+        the ledger below is walked down one section-sized read at a time (each
+        bounded, oldest-first, stopping at the first recorded count above the
+        span) until a span yields a count that is still in the log: that count
+        is the last intact one, and the hole starts right above it. ``0`` when
+        the whole log above count 0 is gone (the repair wipes it all).
+
+        Returns ``None`` when a read was truncated: a partial read proves
+        nothing, so the caller parks and retries rather than advertise a count
+        whose message may be missing too -- exactly the unconfirmable notice
+        that would leave the freeze with no exit.
+        """
+        entries = self._entries_of(state)
+        size = max(1, self.tuning.audit_section_size)
+        top = hole_number - 1
+        while top >= 1:
+            start = ((top - 1) // size) * size + 1
+            records, truncated = await self._read_history(
+                channel,
+                after=entries.get(start - 1),
+                page_cap=read_pages,
+                stop_after=entries.get(top),
+                stop_above=top,
+                recorded=entries,
+            )
+            if truncated:
+                return None
+            present = {record.message_id for record in records}
+            for number in range(top, start - 1, -1):
+                if entries.get(number) in present:
+                    return number
+            top = start - 1
+        return 0
 
     async def _read_history(
         self,
