@@ -960,11 +960,11 @@ async def test_truncated_sweep_still_respects_the_deletion_gate(cc):
     # a partial pass flags a recorded count (id 30) as out of place; it backs
     # a ledger entry, so even a truncated sweep must not delete it. Truncation
     # comes from the traffic above the span (the span's own records are read
-    # whatever the budget): the cap is one page, so the bot messages beyond
-    # count 3's message truncate the read.
+    # whatever the budget): the cap is one page and the tail holds more bot
+    # messages than that, so the read truncates.
     cog, channel = cc
     records = [rec(30, "3", 101)]
-    records += [rec(100 + i, "spam", 999, is_bot=True) for i in range(100)]
+    records += [rec(100 + i, "spam", 999, is_bot=True) for i in range(150)]
     _scan_channel(channel, records)
     await seed(cog, channel, current=3, ledger={1: 10, 2: 20, 3: 30})
     await cog._audit_channel(channel, read_pages=1)  # cap 100: the tail truncates

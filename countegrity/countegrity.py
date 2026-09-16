@@ -1978,14 +1978,21 @@ class Countegrity(commands.Cog):
         cap.
 
         When *span_top* is given (the message id of a span's recorded top
-        count), every record up to it is read whatever the budget: a section
-        is ``audit_section_size`` *counts* wide while the budget bounds
+        count), every record up to it is read whatever the budget, and the
+        budget is spent only by the records *past* it: a section is
+        ``audit_section_size`` *counts* wide while the budget bounds
         *records*, so a span holding extra traffic (a previous counting bot
         confirming each count, a stray) legitimately needs more records than
         the budget allows, and truncating on it every pass would park the walk
         and silently skip the whole-log re-derivation. The budget still bounds
-        what lies past the span -- the newer log, which the tail drain owns.
-        ``None`` (reads that are not a span) keeps the cap absolute.
+        what lies past the span -- the newer log, which the tail drain owns --
+        so the top section, whose read runs on past its recorded tip, completes
+        whenever that tail fits the budget (a legacy bot's confirmation of the
+        tip, the one record newer than it) and parks when it does not. Charging
+        the span's own records to that budget instead spends it before the read
+        reaches the traffic past the span, parking the walk on a read whose
+        span is fully covered. ``None`` (reads that are not a span) keeps the
+        cap absolute.
 
         When *stop_above* is given (a deep section's last number), the read
         also stops at the first *recorded* user count above it (``recorded``
@@ -2019,21 +2026,25 @@ class Countegrity(commands.Cog):
         records: list[Record] = []
         message_cap = page_cap * 100
         truncated = False
+        # The budget bounds the records past the span, not everything read: see
+        # the *span_top* paragraph above. Without a span, every record is past
+        # it, so this counter is exactly the read's length.
+        past_span = 0
         # history(after=...) wants a Snowflake (something with .id), not a raw id.
         after_obj = None if after is None else discord.Object(id=after)
         try:
             async for message in channel.history(limit=None, after=after_obj, oldest_first=True):
-                if len(records) >= message_cap and (
-                    span_top is None or message.id > span_top
-                ):
-                    # A record beyond the cap (and beyond the span's own
-                    # records, when the caller named them): the read is
-                    # genuinely truncated; it is not appended, keeping
+                beyond_span = span_top is None or message.id > span_top
+                if beyond_span and past_span >= message_cap:
+                    # A record past the cap and past the span's own records: the
+                    # read is genuinely truncated; it is not appended, keeping
                     # records <= cap past the span.
                     truncated = True
                     break
                 record = self._record_from_message(message)
                 records.append(record)
+                if beyond_span:
+                    past_span += 1
                 if stop_after is not None and message.id == stop_after:
                     break  # the section's span is fully covered
                 # A *recorded* user count beyond the span proves the span is
