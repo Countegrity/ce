@@ -28,6 +28,9 @@ Gotchas that cost real time on a fresh checkout:
   logs are fully re-audited without one unbounded read.
 - `countegrity/countegrity.py` - marshals Discord I/O and Config against the
   ledger and the audit.
+- `countegrity/texts.py` - the user-facing copy (count rendering, transient
+  notices, repair notices, command replies): pure string building, so the
+  wording unit-tests without a cog.
 - `tests/` - pytest suite: unit tests for the ledger and the audit, mocked-
   Discord tests for the cog. Shared support lives in `tests/helpers.py`
   (builders, mocks, fold/enable harness) and `tests/conftest.py` (fixtures);

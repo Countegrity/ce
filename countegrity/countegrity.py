@@ -17,8 +17,9 @@ at the tip leaves no hole — the ledger below it is still provable — so it is
 simply dropped and the count can be written again, and an edited count
 self-heals once the message reads as its count again.
 
-Logic lives in :mod:`countegrity.ledger` and :mod:`countegrity.audit`
-(pure); this module only marshals Discord I/O and Config state.
+Logic lives in :mod:`countegrity.ledger` and :mod:`countegrity.audit`, and
+the user-facing copy in :mod:`countegrity.texts` (all pure); this module only
+marshals Discord I/O and Config state.
 """
 
 from __future__ import annotations
@@ -28,8 +29,7 @@ import contextlib
 import io
 import logging
 import time
-from collections import Counter
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,58 +38,57 @@ from typing import Any, Optional
 import discord
 from redbot.core import Config, commands, data_manager
 from redbot.core.bot import Red
-from redbot.core.utils.chat_formatting import humanize_number, inline
+from redbot.core.utils.chat_formatting import inline
 
-from .audit import SectionStep, next_section, replay_section, span_missing, walk_top
+from .audit import (
+    SectionStep,
+    mark_sections_verified,
+    next_section,
+    replay_section,
+    sections_per_pass,
+    span_missing,
+)
 from .enable import (
     EnableScan,
     LogValidator,
     PendingEnable,
     PendingEvent,
     replay_events,
-    violation_reason,
 )
 from .ledger import (
     ACCEPTED,
-    DUPLICATE,
-    EXTRA_COMPONENTS,
-    GAP_JUMP,
     IGNORED,
-    NOT_A_COUNT,
-    SAME_AUTHOR,
-    WRONG_NUMBER,
     Ledger,
     Record,
     Verdict,
     mask_of_entries,
     mask_range,
     parse_count,
+    run_is_dense,
 )
 from .store import LedgerStore
+from .texts import (
+    break_notice_text,
+    broken_log_reason,
+    catch_up_notice_text,
+    changed_while_validating_text,
+    delete_notice_text,
+    disconnected_while_validating_text,
+    edit_notice_text,
+    edited_tip_notice_text,
+    enable_refusal_text,
+    format_number,
+    same_author_status_text,
+    unreadable_reason,
+    validating_progress_text,
+    validating_text,
+)
 
 log = logging.getLogger("red.countegrity.countegrity")
 
 # Arbitrary but fixed: keeps this cog's Config namespace separate.
 CONF_IDENTIFIER = 1040432927
 _WIPE_CUSTOM_ID = "countegrity:wipe"
-
-# Refusal report: human labels per violation kind, singular and plural.
-_VIOLATION_GROUPS = {
-    NOT_A_COUNT: ("non-count message", "non-count messages"),
-    GAP_JUMP: ("off-sequence number", "off-sequence numbers"),
-    DUPLICATE: ("duplicate count", "duplicate counts"),
-    WRONG_NUMBER: ("wrong number", "wrong numbers"),
-    SAME_AUTHOR: ("same-author count", "same-author counts"),
-    EXTRA_COMPONENTS: ("count with extra content", "counts with extra content"),
-}
-
-# Live rejection notice per verdict kind; the number-mismatch kinds
-# (GAP_JUMP, DUPLICATE, WRONG_NUMBER) build their own sentence instead.
-_BREAK_REASON = {
-    NOT_A_COUNT: "that message was not a count, so I deleted it",
-    SAME_AUTHOR: "counts must alternate between people; you counted last time. Message deleted",
-    EXTRA_COMPONENTS: "a count message can contain only the number. Message deleted",
-}
 
 
 @dataclass(frozen=True)
@@ -123,12 +122,6 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _run_is_dense(mask: int, start: int, end: int) -> bool:
-    """True when *mask* holds every number in ``[start..end]`` (empty run: True)."""
-    width = end - start + 1
-    return width <= 0 or mask >> start == (1 << width) - 1
-
-
 def _as_int(value: Any, default: Optional[int] = 0) -> Optional[int]:
     """*value* as an int, or *default* when it is not int-like.
 
@@ -139,42 +132,6 @@ def _as_int(value: Any, default: Optional[int] = 0) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError):
         return default
-
-
-def _format_number(value: Optional[int]) -> str:
-    """Render *value* for display; huge values fall back to scientific form.
-
-    ``humanize_number`` quantizes with babel's default precision and raises
-    ``decimal.InvalidOperation`` for integers past roughly 10**25, while a
-    single Discord message can carry integers up to 2000 digits long, so any
-    notice or reply that renders a count is a potential crash site. Values
-    that fail to render use a bounded scientific form instead, which also
-    keeps every notice within Discord's 2000-character limit.
-    """
-    if value is None:
-        return "?"
-    try:
-        return humanize_number(value)
-    except Exception:  # display-only: the rendering must never crash the handler
-        try:
-            return _scientific(value)
-        except Exception:
-            return str(value)
-
-
-def _scientific(value: int) -> str:
-    """A bounded scientific rendering of *value* (7 significant digits).
-
-    Decimal's own ``__format__`` also respects the 28-digit context, so even
-    formatting through it fails for a 2000-digit integer: build the digits
-    by hand instead, where ``str`` stays exact and the result stays short.
-    """
-    sign = "-" if value < 0 else ""
-    magnitude = abs(value)
-    rounded = round(magnitude, -(len(str(magnitude)) - 7))
-    digits = str(rounded)
-    fraction = digits[1:7].ljust(6, "0")
-    return f"{sign}{digits[0]}.{fraction}e{len(digits) - 1:+d}"
 
 
 class WipeConfirmationView(discord.ui.View):
@@ -547,7 +504,6 @@ class Countegrity(commands.Cog):
         return ledger
 
     @staticmethod
-    @staticmethod
     def _cache_tip(store: LedgerStore, current: int) -> Optional[int]:
         """The store cache's tip when its run past *current* is *provable*.
 
@@ -559,7 +515,7 @@ class Countegrity(commands.Cog):
         """
         if store.max_number <= current:
             return None
-        if not _run_is_dense(store.mask, current + 1, store.max_number):
+        if not run_is_dense(store.mask, current + 1, store.max_number):
             return None
         return store.max_number
 
@@ -587,7 +543,7 @@ class Countegrity(commands.Cog):
             # the run past the checkpoint is not provable, so the durable
             # checkpoint stays the base and the log re-derives the rest
             return False
-        if not _run_is_dense(store.mask, ledger.current + 1, tip_number):
+        if not run_is_dense(store.mask, ledger.current + 1, tip_number):
             return False
         ledger.current = tip_number
         ledger._mask = store.mask
@@ -659,26 +615,6 @@ class Countegrity(commands.Cog):
         else:
             new_state["ledger"] = self._string_keys(ledger.entries)
         return new_state
-
-    def _mark_sections_verified(self, state: dict[str, Any], current: int) -> None:
-        """Stamp every section an enable scan just re-derived as fresh.
-
-        The enable scan replays the log from the channel start, so every section
-        covering ``1..current`` was verified by that read; recording it keeps
-        the sweep from re-reading the same log for nothing within the freshness
-        window. Only a scan that read the whole log calls this: a truncated
-        scan proves nothing above its cap.
-        """
-        if current < 1:
-            return
-        size = self.tuning.audit_section_size
-        audit = dict(state.get("audit") or {})
-        sections = dict(audit.get("sections") or {})
-        stamp = _now_iso()
-        for index in range((current - 1) // size + 1):
-            sections[str(index)] = stamp
-        audit["sections"] = sections
-        state["audit"] = audit
 
     @staticmethod
     def _string_keys(entries: Mapping[int, int]) -> dict[str, int]:
@@ -861,7 +797,7 @@ class Countegrity(commands.Cog):
             return
         else:
             await self._delete_message(message)
-            text = self._break_notice_text(verdict, offender_id=message.author.id)
+            text = break_notice_text(verdict, offender_id=message.author.id)
             await self._post_live_notice(channel, text, offender_ids=(message.author.id,))
         self._schedule_catch_up(channel)
 
@@ -992,9 +928,7 @@ class Countegrity(commands.Cog):
                     if offender_id is not None:
                         await self._post_live_notice(
                             channel,
-                            self._edited_tip_notice_text(
-                                int(notice["missing_number"]), offender_id
-                            ),
+                            edited_tip_notice_text(int(notice["missing_number"]), offender_id),
                             offender_ids=(offender_id,),
                         )
                 return
@@ -1017,7 +951,7 @@ class Countegrity(commands.Cog):
                 await self._drop_deleted_tip(channel, state, number)
                 await self._post_live_notice(
                     channel,
-                    self._edited_tip_notice_text(number, record.author_id),
+                    edited_tip_notice_text(number, record.author_id),
                     offender_ids=(record.author_id,),
                 )
                 return
@@ -1147,32 +1081,6 @@ class Countegrity(commands.Cog):
             return
         with contextlib.suppress(discord.HTTPException, discord.Forbidden):
             await message.delete()
-
-    @staticmethod
-    def _break_notice_text(verdict: Verdict, offender_id: int) -> str:
-        """The rejection notice for *verdict*, naming the message's author."""
-        who = f"<@{offender_id}>, "
-        expected = _format_number(verdict.expected)
-        reason = _BREAK_REASON.get(verdict.kind)
-        if reason is not None:
-            return f"{who}{reason}. Next count: {expected}."
-        number = _format_number(verdict.number)
-        return f"{who}expected {expected}, got {number}. Message deleted. Next count: {expected}."
-
-    @staticmethod
-    def _edited_tip_notice_text(number: int, offender_id: int) -> str:
-        """The transient notice for an auto-enforced edited tip, naming the editor.
-
-        The tip's message no longer reads as its count, so automatic
-        enforcement deleted it and rolled the count back; the same shape as
-        every other automatic-enforcement notice: who, what happened, next.
-        """
-        who = f"<@{offender_id}>, "
-        number_text = _format_number(number)
-        return (
-            f"{who}the message that counts {number_text} no longer reads as {number_text}, "
-            f"so I deleted it. Next count: {number_text}."
-        )
 
     # ------------------------------------------------------------------ #
     # catch-up: re-evaluate recent logs on every new addition
@@ -1370,30 +1278,8 @@ class Countegrity(commands.Cog):
         notice is the channel's newest message.
         """
         offenders = tuple(dict.fromkeys(record.author_id for record, _v in violations))
-        text = self._catch_up_notice_text(violations, offenders, expected)
+        text = catch_up_notice_text(violations, offenders, expected)
         await self._post_live_notice(channel, text, offender_ids=offenders)
-
-    @staticmethod
-    def _catch_up_notice_text(
-        violations: list[tuple[Record, Verdict]],
-        offenders: Sequence[int],
-        expected: int,
-    ) -> str:
-        """The notice text for violations cleaned by a catch-up.
-
-        A single violation reads like its live break notice; several are
-        summarized, naming distinct offenders (capped).
-        """
-        if len(violations) == 1:
-            return Countegrity._break_notice_text(violations[0][1], offender_id=offenders[0])
-        mention_cap = 8
-        mentions = ", ".join(f"<@{oid}>" for oid in offenders[:mention_cap])
-        if len(offenders) > mention_cap:
-            mentions += f", and {_format_number(len(offenders) - mention_cap)} more users"
-        return (
-            f"Deleted {_format_number(len(violations))} messages that broke the count "
-            f"sequence: {mentions}. Next count: {_format_number(expected)}."
-        )
 
     # ------------------------------------------------------------------ #
     # audit: whole-log coverage through a sectioned daily sweep
@@ -1506,7 +1392,13 @@ class Countegrity(commands.Cog):
             return  # a live event froze the channel while the drain ran
         audit = state.get("audit") or {}
         current = int(state.get("current", 0))
-        per_pass = self._sections_per_pass(audit, current)
+        per_pass = sections_per_pass(
+            audit,
+            current,
+            section_size=self.tuning.audit_section_size,
+            max_per_pass=self.tuning.audit_max_pass_sections,
+            pass_interval_seconds=self.tuning.audit_pass_interval_seconds,
+        )
         for _ in range(per_pass):
             state = await self._get_state(channel)
             if state is None:
@@ -1620,22 +1512,6 @@ class Countegrity(commands.Cog):
                 ledger.current,
             )
             await self._reconcile_tail(channel)
-
-    def _sections_per_pass(self, audit: dict[str, Any], current: int) -> int:
-        """How many sections this pass may sweep (adaptive backlog drain).
-
-        The sweep must complete a full rotation within a day even for long
-        channels, so the remaining sections are spread over the passes left
-        in a day, capped by ``audit_max_pass_sections`` so a pass can never
-        blow the request budget for hot channels (very long channels degrade
-        gracefully, oldest-first, over a few rotations).
-        """
-        size = self.tuning.audit_section_size
-        top = walk_top(audit.get("next_top"), current)
-        remaining = (top + size - 1) // size
-        cycles_left = max(1, int((24 * 3600) / self.tuning.audit_pass_interval_seconds))
-        per_pass = (remaining + cycles_left - 1) // cycles_left
-        return max(1, min(self.tuning.audit_max_pass_sections, per_pass))
 
     async def _audit_section(
         self,
@@ -1794,7 +1670,7 @@ class Countegrity(commands.Cog):
                     offender_id = self._record_from_message(offender_message).author_id
                     await self._post_live_notice(
                         channel,
-                        self._edited_tip_notice_text(end, offender_id),
+                        edited_tip_notice_text(end, offender_id),
                         offender_ids=(offender_id,),
                     )
                 return False
@@ -2130,51 +2006,6 @@ class Countegrity(commands.Cog):
         """True if *record* still reads as count *number* (same token, no extras)."""
         return record.content == str(number) and not record.has_extra_components
 
-    @staticmethod
-    def _jump_link(channel: discord.TextChannel, message_id: int) -> str:
-        """A Discord jump link to *message_id* in *channel*."""
-        return f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{message_id}"
-
-    @staticmethod
-    def _delete_notice_text(
-        channel: discord.TextChannel, missing_number: int, known_good: int
-    ) -> str:
-        return (
-            f"{channel.mention}: the message for count {_format_number(missing_number)} is gone, "
-            f"so the sequence cannot continue safely. An admin can repair this: everything after "
-            f"the last intact count ({_format_number(known_good)}) will be deleted and counting "
-            f"resumes at {_format_number(missing_number)}. Use the button below to confirm."
-        )
-
-    @staticmethod
-    def _edit_notice_text(
-        channel: discord.TextChannel,
-        missing_number: int,
-        known_good: int,
-        offender_id: Optional[int] = None,
-        offender_message_id: Optional[int] = None,
-    ) -> str:
-        """The repair notice for an edited count, naming the author.
-
-        The message reference is a masked jump link when a message id exists.
-        """
-        who = f"<@{offender_id}>, " if offender_id is not None else ""
-        message_ref = f"the message that counts {_format_number(missing_number)}"
-        if offender_message_id is not None:
-            message_ref = (
-                f"[{message_ref}]({Countegrity._jump_link(channel, offender_message_id)})"
-            )
-        return (
-            f"{channel.mention}: {who}{message_ref} no longer reads as "
-            f"{_format_number(missing_number)}, so the sequence cannot continue safely. "
-            f"Edit that message back to {inline(str(missing_number))} with nothing else "
-            f"attached and the channel resumes; this repair notice is removed automatically "
-            f"once the count is valid again. Otherwise an admin can confirm the repair: "
-            f"everything after the last intact count ({_format_number(known_good)}) is "
-            f"deleted and counting resumes at {_format_number(missing_number)}. Use the "
-            f"button below to confirm."
-        )
-
     async def _drop_deleted_tip(
         self, channel: discord.TextChannel, state: dict[str, Any], number: int
     ) -> None:
@@ -2379,14 +2210,14 @@ class Countegrity(commands.Cog):
             anchor_author = await self._author_of(channel, anchor_message_id)
         view = WipeConfirmationView(self)
         if kind == "edit":
-            text = self._edit_notice_text(
+            text = edit_notice_text(
                 channel, missing_number, known_good, offender_id, offender_message_id
             )
             allowed_mentions = (
                 self._allowed_mentions_for((offender_id,)) if offender_id is not None else None
             )
         else:
-            text = self._delete_notice_text(channel, missing_number, known_good)
+            text = delete_notice_text(channel, missing_number, known_good)
             allowed_mentions = None
         try:
             message = await channel.send(
@@ -2438,8 +2269,8 @@ class Countegrity(commands.Cog):
             next_count = int(state.get("current", missing)) + 1
             await self._post_live_notice(
                 channel,
-                f"Count {_format_number(missing)} is valid again, so the repair notice was "
-                f"removed. Next count: {_format_number(next_count)}.",
+                f"Count {format_number(missing)} is valid again, so the repair notice was "
+                f"removed. Next count: {format_number(next_count)}.",
             )
 
     async def _try_heal_edit_notice(
@@ -2628,8 +2459,8 @@ class Countegrity(commands.Cog):
             await self._save_state(channel, state)
             self._notice_views.pop(interaction.message.id, None)
         await interaction.followup.send(
-            f"Channel truncated at {_format_number(known_good)} ({deleted} messages deleted). "
-            f"Counting resumes at {_format_number(known_good + 1)}.",
+            f"Channel truncated at {format_number(known_good)} ({deleted} messages deleted). "
+            f"Counting resumes at {format_number(known_good + 1)}.",
             ephemeral=True,
         )
 
@@ -2801,23 +2632,21 @@ class Countegrity(commands.Cog):
             self._pending_enables[channel.id] = pending
         try:
             reply = _ProgressReply(ctx)
-            await reply.post(self._validating_text(channel))
+            await reply.post(validating_text(channel))
 
             async def progress(messages: int) -> None:
-                await reply.update(self._validating_progress_text(channel, messages))
+                await reply.update(validating_progress_text(channel, messages))
 
             gap_marker = self._last_gap_ended_at
             scan = await self._scan_log(channel, progress=progress)
             if not scan.ok:
-                await reply.update(
-                    self._enable_refusal_text(channel, scan.reason, scan.violations)
-                )
+                await reply.update(enable_refusal_text(channel, scan.reason, scan.violations))
                 return
             if self._gateway_down_at is not None or self._last_gap_ended_at != gap_marker:
                 # The websocket dropped while the log was read: events in that
                 # window never reached the queue, so the derivation cannot be
                 # trusted to hold the channel's whole log. Refuse and retry.
-                await reply.update(self._disconnected_while_validating_text(channel))
+                await reply.update(disconnected_while_validating_text(channel))
                 return
             # The read is not a snapshot: close the queue under the channel
             # lock, so every event the listeners recorded is replayed here and
@@ -2830,54 +2659,20 @@ class Countegrity(commands.Cog):
                     state = self._enable_state(scan, tip)
                     await self._save_state(channel, state)
             if detached is not None:
-                await reply.update(self._changed_while_validating_text(channel, detached))
+                await reply.update(changed_while_validating_text(channel, detached))
                 return
             text = f"Counting enabled in {channel.mention}. "
             if scan.auto_threshold:
                 limit = int(state["allow_same_before"])
                 text += (
-                    f"Historical same-author counts up to {_format_number(limit)} were kept; "
-                    f"from {_format_number(limit + 1)} on, counts must alternate between people. "
+                    f"Historical same-author counts up to {format_number(limit)} were kept; "
+                    f"from {format_number(limit + 1)} on, counts must alternate between people. "
                 )
-            text += f"Next count: {_format_number(int(state['current']) + 1)}."
+            text += f"Next count: {format_number(int(state['current']) + 1)}."
             await reply.update(text)
         finally:
             if self._pending_enables.get(channel.id) is pending:  # never another run's queue
                 self._pending_enables.pop(channel.id, None)
-
-    @staticmethod
-    def _validating_text(channel: discord.TextChannel) -> str:
-        """The wait notice posted while the whole log is validated."""
-        return (
-            f"Validating the log of {channel.mention} before enabling counting. "
-            "This can take a while on a long channel; I will edit this message as I go."
-        )
-
-    @staticmethod
-    def _validating_progress_text(channel: discord.TextChannel, messages: int) -> str:
-        """The reply while the validation is still reading."""
-        return (
-            f"Validating the log of {channel.mention}: "
-            f"{_format_number(messages)} messages read so far..."
-        )
-
-    @staticmethod
-    def _changed_while_validating_text(channel: discord.TextChannel, detail: str) -> str:
-        """The refusal for a log that changed under a running validation."""
-        return (
-            f"Counting is not enabled in {channel.mention}: the channel changed while its "
-            f"log was being validated ({detail}). Nothing was changed; run this command "
-            "again."
-        )
-
-    @staticmethod
-    def _disconnected_while_validating_text(channel: discord.TextChannel) -> str:
-        """The refusal for a validation that ran through a gateway gap."""
-        return (
-            f"Counting is not enabled in {channel.mention}: the bot lost its connection to "
-            "Discord while the log was being validated, so messages changed in that window "
-            "may have gone unobserved. Nothing was changed; run this command again."
-        )
 
     async def _stream_log(
         self,
@@ -2934,11 +2729,11 @@ class Countegrity(commands.Cog):
         """
         validator, failed = await self._stream_log(channel, progress=progress)
         if failed:
-            return EnableScan(ok=False, reason=self._unreadable_reason(channel))
+            return EnableScan(ok=False, reason=unreadable_reason(channel))
         if not validator.accepted:
             return EnableScan(
                 ok=False,
-                reason=self._broken_log_reason(channel),
+                reason=broken_log_reason(channel),
                 violations=validator.violations,
             )
         return EnableScan(
@@ -2960,66 +2755,13 @@ class Countegrity(commands.Cog):
             state["allow_same_before"] = ledger.current
         # The scan read the whole log, so every section covering it is freshly
         # derived; the sweep need not re-read it within the freshness window.
-        self._mark_sections_verified(state, ledger.current)
+        mark_sections_verified(
+            state,
+            ledger.current,
+            section_size=self.tuning.audit_section_size,
+            stamp=_now_iso(),
+        )
         return state
-
-    @staticmethod
-    def _unreadable_reason(channel: discord.TextChannel) -> str:
-        """The refusal for a validation whose read cannot be trusted."""
-        return (
-            f"Counting is not enabled in {channel.mention}: the channel log "
-            "could not be fully read, so it cannot be validated. Nothing was "
-            "changed; run this command again."
-        )
-
-    @staticmethod
-    def _broken_log_reason(channel: discord.TextChannel) -> str:
-        """The refusal for a log that is not a clean count sequence from 1."""
-        return (
-            f"Counting is not enabled in {channel.mention}: the channel log is not a "
-            "clean count sequence from 1 (non-counting messages, or the first counts "
-            "are missing). Nothing was deleted. Clear the non-counting messages, or "
-            "enable counting in an empty channel, then run this command again."
-        )
-
-    @staticmethod
-    def _enable_refusal_text(
-        channel: discord.TextChannel,
-        reason: str,
-        violations: Sequence[tuple[Record, Verdict]],
-    ) -> str:
-        """The refusal reply: reason plus a breakdown by rule with jump links.
-
-        Message text is never echoed; only a plain-integer content shows its
-        number. *violations* may be a bounded sample with the full tally
-        (:class:`countegrity.enable.ViolationSample`), which is what the
-        whole-log validation hands over.
-        """
-        if not violations:
-            return reason
-        counts = getattr(violations, "counts", None)
-        if counts is None:
-            counts = Counter(verdict.kind for _record, verdict in violations)
-        total = getattr(violations, "total", len(violations))
-        parts = []
-        for kind, (singular, plural) in _VIOLATION_GROUPS.items():
-            number = counts.get(kind, 0)
-            if number:
-                parts.append(f"{number} {singular if number == 1 else plural}")
-        noun = "message" if total == 1 else "messages"
-        lines = [reason, f"Found {total} rule-breaking {noun}: {', '.join(parts)}."]
-        for record, verdict in violations:
-            line = f"- <{Countegrity._jump_link(channel, record.message_id)}>"
-            count = parse_count(record.content or "")
-            if count is not None:
-                line += f" {inline(_format_number(count))}"
-            line += f": {violation_reason(verdict)}"
-            lines.append(line)
-        if total > len(violations):
-            lines.append(
-                f"... and {total - len(violations)} more rule-breaking messages in the channel log."
-            )
-        return "\n".join(lines)
 
     @count.command(name="removechannel", aliases=["disable"])
     @commands.admin_or_permissions(manage_messages=True)
@@ -3062,29 +2804,18 @@ class Countegrity(commands.Cog):
             text = "Use either `off` or `before <count>`, not both."
         elif keyword == "off":
             error = await self._set_allow_same_before(ctx.channel, 0)
-            text = error if error is not None else self._same_author_status_text(0)
+            text = error if error is not None else same_author_status_text(0)
         elif limit is not None:
             # ``before N`` or a bare ``N``: both set the limit.
             error = await self._set_allow_same_before(ctx.channel, limit)
-            text = error if error is not None else self._same_author_status_text(limit)
+            text = error if error is not None else same_author_status_text(limit)
         else:
             value = await self._allow_same_before(ctx.channel)
             if value is None:
                 text = "Counting is not enabled in this channel."
             else:
-                text = self._same_author_status_text(value)
+                text = same_author_status_text(value)
         await self._reply_in_counting_channel(ctx, text)
-
-    @staticmethod
-    def _same_author_status_text(limit: int) -> str:
-        """Describe the author-lock setting for a given limit."""
-        if limit:
-            return (
-                f"Same-author counting is allowed up to count "
-                f"{_format_number(limit)}; the author lock starts at "
-                f"{_format_number(limit + 1)}."
-            )
-        return "Same-author counting is blocked: counts must alternate between people."
 
     async def _reply_in_counting_channel(self, ctx: commands.Context, text: str) -> None:
         """Reply to *ctx*; inside a counting channel use the live-notice path."""
@@ -3118,7 +2849,7 @@ class Countegrity(commands.Cog):
             current = int(state["current"])
             if before < current:
                 return (
-                    f"{channel.mention} is already at count {_format_number(current)}. "
+                    f"{channel.mention} is already at count {format_number(current)}. "
                     "The same-author limit can only be raised from here (set it to at least "
                     "the current count); lowering it would mark already-recorded counts as "
                     "breaches on the next scan."
@@ -3138,9 +2869,9 @@ class Countegrity(commands.Cog):
                 return
             lines = [
                 "Counting is enabled in this channel.",
-                f"Current count: {_format_number(int(state['current']))}",
-                f"Next expected: {_format_number(int(state['current']) + 1)}",
-                f"Counts recorded: {_format_number(len(self._entries_of(state)))}",
+                f"Current count: {format_number(int(state['current']))}",
+                f"Next expected: {format_number(int(state['current']) + 1)}",
+                f"Counts recorded: {format_number(len(self._entries_of(state)))}",
             ]
             last_author = state.get("last_author")
             lines.append(
@@ -3148,10 +2879,10 @@ class Countegrity(commands.Cog):
                 if last_author
                 else "Last counted by: nobody yet"
             )
-            lines.append(self._same_author_status_text(int(state.get("allow_same_before", 0))))
+            lines.append(same_author_status_text(int(state.get("allow_same_before", 0))))
             notice = state.get("notice")
             if notice:
-                missing = _format_number(notice["missing_number"])
+                missing = format_number(notice["missing_number"])
                 if notice.get("kind") == "edit":
                     offender = notice.get("offender_id")
                     who = f" edited by <@{offender}>" if offender else " (edited)"

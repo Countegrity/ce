@@ -34,7 +34,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 from .ledger import (
     ACCEPTED,
@@ -45,7 +45,14 @@ from .ledger import (
     detect_holes,
 )
 
-__all__ = ["next_section", "replay_section", "span_missing", "walk_top"]
+__all__ = [
+    "mark_sections_verified",
+    "next_section",
+    "replay_section",
+    "sections_per_pass",
+    "span_missing",
+    "walk_top",
+]
 
 
 @dataclass(frozen=True)
@@ -91,6 +98,50 @@ def next_section(
     top = walk_top(next_top, current)
     start = ((top - 1) // size) * size + 1
     return SectionStep(start=start, end=top, next_top=start - 1, completes_rotation=start == 1)
+
+
+def sections_per_pass(
+    audit: Mapping[str, Any],
+    current: int,
+    *,
+    section_size: int,
+    max_per_pass: int,
+    pass_interval_seconds: float,
+) -> int:
+    """How many sections one audit pass may sweep (adaptive backlog drain).
+
+    The sweep must complete a full rotation within a day even for long
+    channels, so the remaining sections are spread over the passes left in a
+    day, capped by *max_per_pass* so a pass can never blow the request budget
+    for hot channels (very long channels degrade gracefully, oldest-first,
+    over a few rotations).
+    """
+    top = walk_top(audit.get("next_top"), current)
+    remaining = (top + section_size - 1) // section_size
+    cycles_left = max(1, int((24 * 3600) / pass_interval_seconds))
+    per_pass = (remaining + cycles_left - 1) // cycles_left
+    return max(1, min(max_per_pass, per_pass))
+
+
+def mark_sections_verified(
+    state: dict[str, Any], current: int, *, section_size: int, stamp: str
+) -> None:
+    """Stamp every section *stamp* just re-derived as fresh, in *state*.
+
+    A whole-log read (an enable scan) replays the log from the channel start,
+    so every section covering ``1..current`` was verified by that read;
+    recording it keeps the sweep from re-reading the same log for nothing
+    within the freshness window. Only a caller that read the whole log may
+    call this: a truncated read proves nothing above its cap.
+    """
+    if current < 1:
+        return
+    audit = dict(state.get("audit") or {})
+    sections = dict(audit.get("sections") or {})
+    for index in range((current - 1) // section_size + 1):
+        sections[str(index)] = stamp
+    audit["sections"] = sections
+    state["audit"] = audit
 
 
 def replay_section(

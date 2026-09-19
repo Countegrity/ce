@@ -55,6 +55,7 @@ __all__ = [
     "mask_of_entries",
     "mask_range",
     "parse_count",
+    "run_is_dense",
 ]
 
 # The ledger's number set is dense by construction (accepted counts are
@@ -79,6 +80,19 @@ def mask_range(start: int, end: int) -> int:
         return 0
     width = end - start + 1
     return ((1 << width) - 1) << start
+
+
+def run_is_dense(mask: int, start: int, end: int) -> bool:
+    """True when *mask*'s numbers are exactly the run ``[start..end]``.
+
+    Every number of the run must be set and nothing may sit above *end*: the
+    callers ask this of a ledger whose rows are supposed to stop at the tip
+    they name, where a row past *end* means the mask has moved on and the run
+    no longer describes it. An empty run (``end < start``) is dense: there is
+    nothing to prove.
+    """
+    width = end - start + 1
+    return width <= 0 or mask >> start == (1 << width) - 1
 
 
 def mask_bits(mask: int) -> list[int]:

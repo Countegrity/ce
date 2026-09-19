@@ -17,6 +17,7 @@ from countegrity.ledger import (
     mask_range,
     parse_count,
     rebuild,
+    run_is_dense,
 )
 from tests.helpers import rec
 
@@ -392,3 +393,27 @@ def test_detect_holes_runs_on_masks():
     derived = {n: n for n in range(1, 42)}
     assert detect_holes(persisted, derived) == list(range(42, 51))
     assert detect_holes(persisted, dict(persisted)) == []
+
+
+def test_run_is_dense_needs_every_number_in_the_run():
+    mask = mask_range(1, 5)
+    assert run_is_dense(mask, 1, 5)
+    assert run_is_dense(mask, 2, 5)  # a sub-run of a dense run is dense
+    assert not run_is_dense(mask, 1, 6)  # 6 is not set
+    holed = mask_range(1, 4) | (1 << 6)
+    assert not run_is_dense(holed, 1, 5)  # 5 is missing
+
+
+def test_run_is_dense_rejects_rows_above_the_run():
+    # *end* is the tip the run is asked to end at: a row above it means the
+    # mask has moved on (the store cache grew), so the run no longer
+    # describes the mask the caller is about to adopt
+    mask = mask_range(1, 9)
+    assert run_is_dense(mask, 1, 9)
+    assert not run_is_dense(mask, 1, 5)
+
+
+def test_run_is_dense_empty_run_is_dense():
+    # a checkpoint at the tip has no run to prove either way
+    assert run_is_dense(0, 1, 0)
+    assert run_is_dense(0, 5, 4)

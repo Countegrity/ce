@@ -1,6 +1,12 @@
 """Unit tests for the pure sectioned-audit logic in countegrity.audit."""
 
-from countegrity.audit import next_section, replay_section, span_missing
+from countegrity.audit import (
+    mark_sections_verified,
+    next_section,
+    replay_section,
+    sections_per_pass,
+    span_missing,
+)
 from countegrity.ledger import NOT_A_COUNT, SAME_AUTHOR
 from tests.helpers import rec
 
@@ -162,3 +168,70 @@ def test_span_missing_never_reports_unrecorded_numbers():
     derived = {}
     assert span_missing(persisted, derived, 1, 2) == [2]
     assert span_missing(persisted, derived, 1, 1) == []
+
+
+def test_sections_per_pass_spreads_the_rotation_over_a_day():
+    # 3,000,000 counts at 3,000 per section is 1,000 sections; the default
+    # cadence is 144 passes a day, so the walk needs 7 a pass
+    assert (
+        sections_per_pass(
+            {},
+            3_000_000,
+            section_size=3000,
+            max_per_pass=8,
+            pass_interval_seconds=600,
+        )
+        == 7
+    )
+
+
+def test_sections_per_pass_is_capped_and_never_zero():
+    # a single-section channel sweeps once, and an enormous backlog degrades
+    # to the per-pass ceiling instead of bursting the request budget
+    assert (
+        sections_per_pass({}, 5, section_size=3000, max_per_pass=8, pass_interval_seconds=600) == 1
+    )
+    assert (
+        sections_per_pass(
+            {},
+            300_000_000,
+            section_size=3000,
+            max_per_pass=8,
+            pass_interval_seconds=600,
+        )
+        == 8
+    )
+
+
+def test_sections_per_pass_honours_the_walk_position():
+    # a walk parked deep in the log has only that much left to sweep, however
+    # long the channel above it is
+    audit = {"next_top": 3000}  # 1 section left (3,000..1)
+    assert (
+        sections_per_pass(
+            audit, 3_000_000, section_size=3000, max_per_pass=8, pass_interval_seconds=600
+        )
+        == 1
+    )
+
+
+def test_mark_sections_verified_stamps_every_section_read():
+    state = {"audit": {"next_top": 7, "sections": {"0": "old"}}}
+    mark_sections_verified(state, 6500, section_size=3000, stamp="now")
+    # 6,500 counts span sections 0, 1 and 2; untouched sections keep their stamp
+    assert state["audit"]["sections"] == {"0": "now", "1": "now", "2": "now"}
+    assert state["audit"]["next_top"] == 7  # the walk position is not the scan's business
+
+
+def test_mark_sections_verified_leaves_nothing_to_stamp_alone():
+    state = {"audit": {"sections": {}}}
+    mark_sections_verified(state, 0, section_size=3000, stamp="now")
+    assert state["audit"]["sections"] == {}
+    assert "audit" in state  # a scan of an empty channel touches nothing
+
+
+def test_mark_sections_verified_does_not_alias_the_caller_state():
+    original = {"next_top": None, "sections": {"0": "old"}}
+    state = {"audit": original}
+    mark_sections_verified(state, 3000, section_size=3000, stamp="now")
+    assert original == {"next_top": None, "sections": {"0": "old"}}
