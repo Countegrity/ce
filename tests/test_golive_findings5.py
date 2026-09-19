@@ -24,7 +24,7 @@ the bug report:
 2. A takeover scan that *fails* partway is read as a log longer than the enable
    cap. ``_takeover_state`` accepts any log whose read so far replays clean and
    defers the rest to ``_reconcile_tail``; the deferral is only safe when the
-   scan was cut off by ``enable_page_cap`` (the tail is then reachable). A read
+   scan was cut off by the enable cap (the tail is then reachable). A read
    that died mid-page (a 5xx, a reset connection, an exhausted rate limit)
    leaves a clean *prefix* and a ``truncated`` flag that means "the read may be
    incomplete", and the tail fold then gives up on its first read that yields

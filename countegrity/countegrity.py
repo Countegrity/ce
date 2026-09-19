@@ -64,7 +64,6 @@ from .ledger import (
     mask_of_entries,
     mask_range,
     parse_count,
-    rebuild,
 )
 from .store import LedgerStore
 
@@ -105,8 +104,7 @@ HISTORY_PAGE_SLEEP_SECONDS = 0.2  # pacing between history requests (rate-limit 
 AUDIT_DRAIN_PAGES = 10  # tail fold: history requests the audit may spend per channel per pass
 AUDIT_MAX_PASS_SECTIONS = 8  # adaptive sweep backlog ceiling per pass
 AUDIT_FRESHNESS_HOURS = 24  # re-derive a section again after this long, even with no gateway gap
-ENABLE_CHUNK_PAGES = 20  # history requests per chunk of the enable's whole-log read
-ENABLE_PAGE_CAP = 10_000  # history requests the checkpoint-recovery scan may cover
+ENABLE_CHUNK_PAGES = 20  # history requests per chunk of a whole-log read
 CATCH_UP_PAGE_CAP = 5  # history requests per catch-up
 CATCH_UP_DEBOUNCE_SECONDS = 2.0  # quiet period before a catch-up re-evaluates
 LIVE_NOTICE_COOLDOWN_SECONDS = 5.0  # coalesce break notices within this window
@@ -132,7 +130,6 @@ class Tuning:
     audit_max_pass_sections: int = AUDIT_MAX_PASS_SECTIONS
     audit_freshness_hours: float = AUDIT_FRESHNESS_HOURS
     enable_chunk_pages: int = ENABLE_CHUNK_PAGES
-    enable_page_cap: int = ENABLE_PAGE_CAP
     catch_up_page_cap: int = CATCH_UP_PAGE_CAP
     catch_up_debounce_seconds: float = CATCH_UP_DEBOUNCE_SECONDS
     live_notice_cooldown_seconds: float = LIVE_NOTICE_COOLDOWN_SECONDS
@@ -1185,11 +1182,11 @@ class Countegrity(commands.Cog):
     async def _reconcile_tail(self, channel: discord.TextChannel) -> None:
         """Fold everything newer than a re-derived checkpoint before live counting.
 
-        The checkpoint recovery scan is capped (``enable_page_cap`` pages); a
-        channel whose log is longer is still restored only once the whole
-        unread tail is folded into the derivation, so the first live counts
-        are judged against the true tip instead of being deleted as gap jumps.
-        Folds in bounded pages; the lock is held by the caller so no live
+        The checkpoint recovery re-derives the whole log in bounded chunks; a
+        channel whose log still moved while it read is restored only once the
+        whole unread tail is folded into the derivation, so the first live
+        counts are judged against the true tip instead of being deleted as gap
+        jumps. Folds in bounded pages; the lock is held by the caller so no live
         traffic can outrun it.
 
         Read-only (``enforce=False``): the recovery is documented to delete
@@ -1578,10 +1575,10 @@ class Countegrity(commands.Cog):
         The store is not a source of truth: when its file is corrupted or
         missing, Config still records the count but the rows that prove it are
         gone, so the sweep has no prefix to cross and live traffic is ignored.
-        The whole log is replayed exactly like an enable validation (bounded by
-        ``enable_page_cap``) and the derivation adopted, with the tail
-        reconciled so even a channel longer than the cap is fully restored.
-        Nothing is deleted here.
+        The whole log is replayed exactly like an enable validation -- the same
+        streaming derivation, read in ``enable_chunk_pages``-page chunks so even
+        a channel longer than a single capped read is fully restored, with the
+        tail reconciled afterwards. Nothing is deleted here.
 
         A log that cannot be re-derived (a count deleted after the ledger was
         lost) is never guessed at: the admin repair notice is raised for the
@@ -1593,21 +1590,18 @@ class Countegrity(commands.Cog):
         intact channel on a repair that deletes every real count above the
         checkpoint.
         """
-        records, truncated, _ = await self._read_history(
-            channel, after=None, page_cap=self.tuning.enable_page_cap
-        )
         try:
             stored_limit = int(state.get("allow_same_before", 0))
             recorded = int(state.get("current", 0))
         except (TypeError, ValueError):
             stored_limit = 0
             recorded = 0
-        strict = rebuild(records, allow_same_before=stored_limit)
-        permissive = rebuild(records, allow_same_before=None)
-        reach = permissive.ledger.current
+        validator, failed = await self._stream_log(channel, allow_same_before=stored_limit)
+        if failed:
+            return  # a failed read proves nothing: retry next pass
+        strict, permissive = validator.strict, validator.permissive
+        reach = permissive.current
         if reach < recorded:
-            if truncated:
-                return  # a failed or partial read proves nothing: retry next pass
             if reach + 1 < recorded:
                 # More than the recorded tip went missing: the hole sits below
                 # the tip (the counts above it still exist, or the checkpoint
@@ -1624,18 +1618,18 @@ class Countegrity(commands.Cog):
                     channel,
                     missing_number=reach + 1,
                     known_good=reach,
-                    anchor_message_id=permissive.ledger.entries.get(reach),
+                    anchor_message_id=permissive.entries.get(reach),
                 )
                 return
             # Exactly the recorded tip is unproven: it leaves no hole (nothing
             # above it survives to depend on it), so the derivation below it is
             # adopted and that count can simply be written again.
-        if strict.ledger.current == reach:
-            ledger, limit = strict.ledger, stored_limit
+        if strict.current == reach:
+            ledger, limit = strict, stored_limit
         else:
             # Historical same-author increments (a lenient-bot log): keep them
             # and freeze the author lock at the derived tip, like an enable.
-            ledger, limit = permissive.ledger, permissive.ledger.current
+            ledger, limit = permissive, permissive.current
         new_state = self._state_from_ledger(state, ledger)
         new_state["allow_same_before"] = int(limit)
         new_state["last_message_id"] = ledger.entries.get(ledger.current)
@@ -2905,6 +2899,41 @@ class Countegrity(commands.Cog):
             "may have gone unobserved. Nothing was changed; run this command again."
         )
 
+    async def _stream_log(
+        self,
+        channel: discord.TextChannel,
+        *,
+        allow_same_before: Optional[int] = 0,
+        progress: Optional[Callable[[int], Awaitable[None]]] = None,
+    ) -> tuple[LogValidator, bool]:
+        """Stream the whole log into a :class:`LogValidator`.
+
+        Reads ``enable_chunk_pages``-page chunks until the log is covered, so a
+        channel longer than any single capped read (the lost-checkpoint
+        recovery's whole-log replay) is derived without materializing the log
+        and without a hard cap. Returns ``(validator, failed)``; *failed* is
+        True when a chunk's read died, which proves nothing: the caller must
+        refuse rather than act on a partial derivation. *progress*, when given,
+        is called with the running record count after every chunk that leaves
+        more to read. Each chunk starts after the previous chunk's last record,
+        so a covered log costs one read.
+        """
+        validator = LogValidator(allow_same_before=allow_same_before)
+        after: Optional[int] = None
+        while True:
+            records, truncated, failed = await self._read_history(
+                channel, after=after, page_cap=self.tuning.enable_chunk_pages
+            )
+            for record in records:
+                validator.ingest(record)
+            if failed:
+                return validator, True
+            if not records or not truncated:
+                return validator, False
+            after = records[-1].message_id
+            if progress is not None:
+                await progress(validator.records)
+
     async def _scan_log(
         self,
         channel: discord.TextChannel,
@@ -2923,21 +2952,9 @@ class Countegrity(commands.Cog):
         A read that fails refuses the enable: a partial log proves nothing, and
         no later fold can repair a checkpoint derived from one.
         """
-        validator = LogValidator()
-        after: Optional[int] = None
-        while True:
-            records, truncated, failed = await self._read_history(
-                channel, after=after, page_cap=self.tuning.enable_chunk_pages
-            )
-            for record in records:
-                validator.ingest(record)
-            if failed:
-                return EnableScan(ok=False, reason=self._unreadable_reason(channel))
-            if not records or not truncated:
-                break
-            after = records[-1].message_id
-            if progress is not None:
-                await progress(validator.records)
+        validator, failed = await self._stream_log(channel, progress=progress)
+        if failed:
+            return EnableScan(ok=False, reason=self._unreadable_reason(channel))
         if not validator.accepted:
             return EnableScan(
                 ok=False,

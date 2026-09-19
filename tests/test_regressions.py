@@ -16,7 +16,7 @@ is the bug report. The numbers match the audit findings.
    and a fold cancelled before its save leaving the divergence persistent
    (2b -- ``_schedule_catch_up`` cancels the in-flight catch-up on every new
    message, so this is routine).
-3. Enabling validated only the first ``enable_page_cap`` pages and folded the
+3. Enabling validated only the first capped page and folded the
    unvalidated tail read-only, so a rule-breaking message above the cap was
    enabled over silently (``_takeover_state`` discarded its truncation flag and
    ``count_setchannel`` folded the tail with ``_fold_tail``). Enabling now
@@ -251,7 +251,7 @@ async def test_cancelled_fold_does_not_delete_the_next_count(config_fr):
 async def test_enable_over_a_long_log_does_not_delete_tail_messages(config_fr):
     """Enabling validates the *whole* log and is documented to refuse a log
     that is not a clean sequence from 1, deleting nothing. The old enable
-    validated at most ``enable_page_cap`` pages and folded the rest read-only,
+    validated at most a capped page and folded the rest read-only,
     so a rule-breaking message above the cap was enabled over silently (the
     tail's violations were left to the sweep's deletion gate)."""
     log = _clean_log(100)
@@ -262,7 +262,7 @@ async def test_enable_over_a_long_log_does_not_delete_tail_messages(config_fr):
     log.append(rec(1_000_103, "101", 101))
     channel, _guild = make_channel()
 
-    tuning = Tuning(enable_page_cap=1, enable_chunk_pages=1)
+    tuning = Tuning(enable_chunk_pages=1)
     async with cog_with(config_fr, tuning=tuning) as cog:
         await _enable(cog, channel, log)
 

@@ -112,7 +112,7 @@ async def test_violation_beyond_the_old_scan_cap_refuses_the_enable(config_fr):
     log = _clean_log(150) + [rec(_MID_BASE + 151, "hello", 101)]
     channel, _guild = make_channel()
     _real_history_channel(channel, log)
-    tuning = Tuning(enable_page_cap=1, enable_chunk_pages=1)
+    tuning = Tuning(enable_chunk_pages=1)
     async with cog_with(config_fr, tuning=tuning) as cog:
         ctx = await _ctx_for(channel)
         await cog.count_setchannel.callback(cog, ctx)

@@ -264,8 +264,8 @@ async def test_audit_does_not_reread_the_log_for_a_lagging_checkpoint(cc):
     save syncs them -- a lag ``_live_ledger`` and ``refresh_cache`` treat as
     routine. The check runs before the drain that would heal the lag, so the
     sweep answers a two-count lag by re-reading the whole channel log from the
-    beginning (up to ``enable_page_cap`` history requests, and rolling the
-    checkpoint back on a channel longer than that cap)."""
+    beginning (a whole-log recovery read, where a single drain from the
+    checkpoint would have healed the lag)."""
     cog, channel = cc
     log = _clean_log(100)
     await _enable(cog, channel, log)
@@ -287,9 +287,7 @@ async def test_audit_does_not_reread_the_log_for_a_lagging_checkpoint(cc):
         "the sweep re-read the channel log from the beginning because the store "
         "cache held 2 counts a failed fold never saved: a cache-ahead checkpoint "
         "is a normal state, not a lost ledger. That read is the whole channel "
-        "(up to enable_page_cap history requests) where a single drain from the "
-        "checkpoint would have healed the lag, and on a log longer than the cap "
-        "it adopts a checkpoint at the cap and rolls the channel back"
+        "log where a single drain from the checkpoint would have healed the lag"
     )
 
 

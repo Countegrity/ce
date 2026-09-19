@@ -104,17 +104,20 @@ class ViolationSample(list):
 class LogValidator:
     """A streaming whole-log enable validation.
 
-    Mirrors one pass of ``rebuild(records)`` (strict: the author lock as
-    configured) *and* one of ``rebuild(records, allow_same_before=None)``
-    (permissive: the lock lifted) over the same records, which is what an
-    enable compares: a log that breaks only the author lock is accepted with
-    the lock frozen at its current count, anything else is refused. Both
-    derivations are fed every record, so the result matches the whole-log
-    rebuilds exactly without holding the log.
+    Mirrors one pass of ``rebuild(records, allow_same_before=...)`` (strict: the
+    author lock as configured) *and* one of
+    ``rebuild(records, allow_same_before=None)`` (permissive: the lock lifted)
+    over the same records, which is what an enable compares: a log that breaks
+    only the author lock is accepted with the lock frozen at its current count,
+    anything else is refused. Both derivations are fed every record, so the
+    result matches the whole-log rebuilds exactly without holding the log.
+    *allow_same_before* is the strict pass's lock limit (the enable uses the
+    default, 0: no checkpoint exists yet; the lost-checkpoint recovery passes
+    the stored limit so a lenient-bot log re-derives as it did live).
     """
 
-    def __init__(self) -> None:
-        self.strict = Ledger()
+    def __init__(self, *, allow_same_before: Optional[int] = 0) -> None:
+        self.strict = Ledger(allow_same_before=allow_same_before)
         self.permissive = Ledger(allow_same_before=None)
         self.violations = ViolationSample()
         self.records = 0  # every record read, for the progress notice
