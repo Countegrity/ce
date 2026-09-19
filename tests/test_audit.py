@@ -1,13 +1,8 @@
 """Unit tests for the pure sectioned-audit logic in countegrity.audit."""
 
 from countegrity.audit import next_section, replay_section, span_missing
-from countegrity.ledger import NOT_A_COUNT, SAME_AUTHOR, Record
-
-
-# fmt: off
-def rec(message_id, content, author_id, **kw):
-    return Record(message_id=message_id, content=content, author_id=author_id, **kw)
-# fmt: on
+from countegrity.ledger import NOT_A_COUNT, SAME_AUTHOR
+from tests.helpers import rec
 
 
 def test_next_section_empty_channel():

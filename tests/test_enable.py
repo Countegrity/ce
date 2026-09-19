@@ -16,7 +16,7 @@ from countegrity.enable import (
     replay_events,
 )
 from countegrity.ledger import NOT_A_COUNT, Ledger, rebuild
-from tests.test_countegrity import rec
+from tests.helpers import rec
 
 _BASE = 1_000_000
 

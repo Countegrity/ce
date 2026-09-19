@@ -31,22 +31,20 @@ from unittest.mock import AsyncMock, MagicMock
 
 from countegrity.countegrity import Tuning
 from countegrity.enable import PendingEnable
-from tests.test_countegrity import (
-    _ctx_for,
-    _real_history_channel,
+from tests.helpers import (
+    ctx_for,
+    real_history_channel,
+    clean_log,
     cog_with,
     final_reply,
     make_channel,
     make_message,
+    payload,
     rec,
+    wire_events,
 )
 
 _MID_BASE = 1_000_000  # message id of count n is base + n
-
-
-def _clean_log(upto, *, base=_MID_BASE):
-    """A clean alternating log of counts 1..*upto* (message id == base + n)."""
-    return [rec(base + n, str(n), 100 + (n % 2)) for n in range(1, upto + 1)]
 
 
 async def _noop():
@@ -80,19 +78,6 @@ def _hook_history(channel, records, *, at_after, hook):
     return messages
 
 
-def _wire_events(cog, channel):
-    """Let the message listener and the raw event handlers resolve *channel*."""
-    cog.bot.get_channel = MagicMock(return_value=channel)
-    cog.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
-
-
-def _payload(channel_id, message_id):
-    payload = MagicMock()
-    payload.channel_id = channel_id
-    payload.message_id = message_id
-    return payload
-
-
 def _progress_counts(edits):
     """The "N messages read" tallies in a reply's edits, in order."""
     found = [re.search(r"([\d,]+) messages read", text) for text in edits]
@@ -109,12 +94,12 @@ async def test_violation_beyond_the_old_scan_cap_refuses_the_enable(config_fr):
     from 1, and is documented to delete nothing. The old enable validated one
     capped page and folded the rest read-only, so a rule-breaking message above
     the cap was enabled over silently; the full validation must refuse it."""
-    log = _clean_log(150) + [rec(_MID_BASE + 151, "hello", 101)]
+    log = clean_log(150, base=_MID_BASE) + [rec(_MID_BASE + 151, "hello", 101)]
     channel, _guild = make_channel()
-    _real_history_channel(channel, log)
+    real_history_channel(channel, log)
     tuning = Tuning(enable_chunk_pages=1)
     async with cog_with(config_fr, tuning=tuning) as cog:
-        ctx = await _ctx_for(channel)
+        ctx = await ctx_for(channel)
         await cog.count_setchannel.callback(cog, ctx)
 
         assert await cog._get_state(channel) is None, (
@@ -139,12 +124,12 @@ async def test_validation_posts_once_and_edits_its_progress(config_fr):
     is the outcome; the old enable read one capped page and answered in a fresh
     message, so a long wait was indistinguishable from a hang."""
     N = 250
-    log = _clean_log(N)
+    log = clean_log(N, base=_MID_BASE)
     channel, _guild = make_channel()
-    _real_history_channel(channel, log)
+    real_history_channel(channel, log)
     tuning = Tuning(enable_chunk_pages=1)  # 100-record chunks: 2 progress edits
     async with cog_with(config_fr, tuning=tuning) as cog:
-        ctx = await _ctx_for(channel)
+        ctx = await ctx_for(channel)
         await cog.count_setchannel.callback(cog, ctx)
 
         assert ctx.send.await_count == 1, (
@@ -178,19 +163,19 @@ async def test_count_posted_during_validation_is_replayed(config_fr):
     derivation, so the enabled checkpoint is at the true tip and the count is
     never judged -- and deleted -- by the path that runs after the enable."""
     N = 250
-    log = _clean_log(N)
+    log = clean_log(N, base=_MID_BASE)
     channel, _guild = make_channel()
     live = make_message(channel, str(N + 1), 100 + ((N + 1) % 2), _MID_BASE + N + 1)
     tuning = Tuning(enable_chunk_pages=1)
     async with cog_with(config_fr, tuning=tuning) as cog:
-        _wire_events(cog, channel)
+        wire_events(cog, channel)
         _hook_history(
             channel,
             log,
             at_after=_MID_BASE + 100,
             hook=lambda: cog.on_message_without_command(live),
         )
-        ctx = await _ctx_for(channel)
+        ctx = await ctx_for(channel)
         await asyncio.wait_for(cog.count_setchannel.callback(cog, ctx), timeout=5)
 
         state = await cog._get_state(channel)
@@ -212,18 +197,18 @@ async def test_counted_message_deleted_during_validation_refuses_the_enable(conf
     the scan proved is no longer the log the channel holds, so the enable must
     refuse (nothing is enabled, nothing is deleted) and the admin rerun it."""
     N = 250
-    log = _clean_log(N)
+    log = clean_log(N, base=_MID_BASE)
     channel, _guild = make_channel()
     tuning = Tuning(enable_chunk_pages=1)
     async with cog_with(config_fr, tuning=tuning) as cog:
-        _wire_events(cog, channel)
+        wire_events(cog, channel)
         _hook_history(
             channel,
             log,
             at_after=_MID_BASE + 100,  # count 50 (chunk 1) was already validated
-            hook=lambda: cog.on_raw_message_delete(_payload(channel.id, _MID_BASE + 50)),
+            hook=lambda: cog.on_raw_message_delete(payload(channel.id, _MID_BASE + 50)),
         )
-        ctx = await _ctx_for(channel)
+        ctx = await ctx_for(channel)
         await asyncio.wait_for(cog.count_setchannel.callback(cog, ctx), timeout=5)
 
         assert await cog._get_state(channel) is None, (
@@ -242,18 +227,18 @@ async def test_counted_message_edited_during_validation_refuses_the_enable(confi
     channel holds any more, so the derivation cannot be trusted and the enable
     is refused."""
     N = 250
-    log = _clean_log(N)
+    log = clean_log(N, base=_MID_BASE)
     channel, _guild = make_channel()
     tuning = Tuning(enable_chunk_pages=1)
     async with cog_with(config_fr, tuning=tuning) as cog:
-        _wire_events(cog, channel)
+        wire_events(cog, channel)
         _hook_history(
             channel,
             log,
             at_after=_MID_BASE + 100,
-            hook=lambda: cog.on_raw_message_edit(_payload(channel.id, _MID_BASE + 50)),
+            hook=lambda: cog.on_raw_message_edit(payload(channel.id, _MID_BASE + 50)),
         )
-        ctx = await _ctx_for(channel)
+        ctx = await ctx_for(channel)
         await asyncio.wait_for(cog.count_setchannel.callback(cog, ctx), timeout=5)
 
         assert await cog._get_state(channel) is None, (
@@ -270,19 +255,19 @@ async def test_rule_breaking_message_posted_during_validation_refuses_the_enable
     the enable refuses -- and deletes nothing, unlike the live path, which
     would have deleted it once the channel was enabled."""
     N = 250
-    log = _clean_log(N)
+    log = clean_log(N, base=_MID_BASE)
     channel, _guild = make_channel()
     live = make_message(channel, "hello", 101, _MID_BASE + N + 1)
     tuning = Tuning(enable_chunk_pages=1)
     async with cog_with(config_fr, tuning=tuning) as cog:
-        _wire_events(cog, channel)
+        wire_events(cog, channel)
         _hook_history(
             channel,
             log,
             at_after=_MID_BASE + 100,
             hook=lambda: cog.on_message_without_command(live),
         )
-        ctx = await _ctx_for(channel)
+        ctx = await ctx_for(channel)
         await asyncio.wait_for(cog.count_setchannel.callback(cog, ctx), timeout=5)
 
         assert await cog._get_state(channel) is None, (
@@ -298,7 +283,7 @@ async def test_gateway_gap_during_validation_refuses_the_enable(config_fr):
     that ran through a disconnect read a log whose changes it could not have
     seen, so the enable must refuse rather than adopt it."""
     N = 250
-    log = _clean_log(N)
+    log = clean_log(N, base=_MID_BASE)
     channel, _guild = make_channel()
     tuning = Tuning(enable_chunk_pages=1)
 
@@ -307,9 +292,9 @@ async def test_gateway_gap_during_validation_refuses_the_enable(config_fr):
         await cog.on_gateway_connect()
 
     async with cog_with(config_fr, tuning=tuning) as cog:
-        _wire_events(cog, channel)
+        wire_events(cog, channel)
         _hook_history(channel, log, at_after=_MID_BASE + 100, hook=drop_and_reconnect)
-        ctx = await _ctx_for(channel)
+        ctx = await ctx_for(channel)
         await cog.count_setchannel.callback(cog, ctx)
 
         assert await cog._get_state(channel) is None, (
@@ -329,12 +314,12 @@ async def test_setchannel_during_a_running_validation_is_refused(config_fr):
     """Two validations of the same channel would each queue the channel's
     events and race to enable it, so the second invocation must be refused
     while the first runs."""
-    log = _clean_log(3)
+    log = clean_log(3, base=_MID_BASE)
     channel, _guild = make_channel()
-    _real_history_channel(channel, log)
+    real_history_channel(channel, log)
     async with cog_with(config_fr) as cog:
         cog._pending_enables[channel.id] = PendingEnable()
-        ctx = await _ctx_for(channel)
+        ctx = await ctx_for(channel)
         await cog.count_setchannel.callback(cog, ctx)
 
         assert await cog._get_state(channel) is None

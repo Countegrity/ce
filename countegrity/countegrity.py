@@ -40,7 +40,7 @@ from redbot.core import Config, commands, data_manager
 from redbot.core.bot import Red
 from redbot.core.utils.chat_formatting import humanize_number, inline
 
-from .audit import SectionStep, next_section, replay_section, span_missing
+from .audit import SectionStep, next_section, replay_section, span_missing, walk_top
 from .enable import (
     EnableScan,
     LogValidator,
@@ -91,54 +91,54 @@ _BREAK_REASON = {
     EXTRA_COMPONENTS: "a count message can contain only the number. Message deleted",
 }
 
-# Internal tuning, fixed on purpose: these are the optimal settings for every
-# channel. There is no config surface for them, so guild admins have nothing
-# extra to manage and behavior cannot drift between deployments. The values
-# live in :class:`Tuning`, injected at construction so tests can exercise the
-# same flows at a small scale (tiny read caps and section sizes) instead of
-# mutating module globals.
-AUDIT_PASS_INTERVAL_SECONDS = 600  # per-channel audit pass cadence (~144/day)
-AUDIT_SECTION_SIZE = 3_000  # counts per sweep section (one read-budget unit)
-AUDIT_READ_PAGES = 30  # history requests per section read (3,000 records max)
-HISTORY_PAGE_SLEEP_SECONDS = 0.2  # pacing between history requests (rate-limit budget)
-AUDIT_DRAIN_PAGES = 10  # tail fold: history requests the audit may spend per channel per pass
-AUDIT_MAX_PASS_SECTIONS = 8  # adaptive sweep backlog ceiling per pass
-AUDIT_FRESHNESS_HOURS = 24  # re-derive a section again after this long, even with no gateway gap
-ENABLE_CHUNK_PAGES = 20  # history requests per chunk of a whole-log read
-CATCH_UP_PAGE_CAP = 5  # history requests per catch-up
-CATCH_UP_DEBOUNCE_SECONDS = 2.0  # quiet period before a catch-up re-evaluates
-LIVE_NOTICE_COOLDOWN_SECONDS = 5.0  # coalesce break notices within this window
-BOT_MESSAGE_TTL_SECONDS = 30.0  # how long the bot's own messages may stay before deletion
-REPAIR_NOTICE_DEBOUNCE_SECONDS = 3.0  # coalesce a burst of breaches into one repair notice
-
 
 @dataclass(frozen=True)
 class Tuning:
-    """The cog's internal tuning knobs; module constants are the defaults.
+    """The cog's internal tuning knobs: the production values of every cap.
 
-    Injected (not monkeypatched): every scaled-down unit test builds a
-    :class:`Countegrity` with a small-scale ``Tuning`` so the same code paths
-    run against tiny caps (a 300-record enable scan, 100-count sections)
-    instead of the full million-record production sizes.
+    Fixed on purpose -- these are the optimal settings for every channel, with
+    no config surface, so guild admins have nothing extra to manage and
+    behavior cannot drift between deployments. Injected (not monkeypatched) at
+    construction so every scaled-down test runs the same code paths against
+    tiny caps (a 300-record enable scan, 100-count sections) instead of the
+    full million-record production sizes.
     """
 
-    audit_pass_interval_seconds: float = AUDIT_PASS_INTERVAL_SECONDS
-    audit_section_size: int = AUDIT_SECTION_SIZE
-    audit_read_pages: int = AUDIT_READ_PAGES
-    history_page_sleep_seconds: float = HISTORY_PAGE_SLEEP_SECONDS
-    audit_drain_pages: int = AUDIT_DRAIN_PAGES
-    audit_max_pass_sections: int = AUDIT_MAX_PASS_SECTIONS
-    audit_freshness_hours: float = AUDIT_FRESHNESS_HOURS
-    enable_chunk_pages: int = ENABLE_CHUNK_PAGES
-    catch_up_page_cap: int = CATCH_UP_PAGE_CAP
-    catch_up_debounce_seconds: float = CATCH_UP_DEBOUNCE_SECONDS
-    live_notice_cooldown_seconds: float = LIVE_NOTICE_COOLDOWN_SECONDS
-    bot_message_ttl_seconds: float = BOT_MESSAGE_TTL_SECONDS
-    repair_notice_debounce_seconds: float = REPAIR_NOTICE_DEBOUNCE_SECONDS
+    audit_pass_interval_seconds: float = 600  # per-channel audit pass cadence (~144/day)
+    audit_section_size: int = 3_000  # counts per sweep section (one read-budget unit)
+    audit_read_pages: int = 30  # history requests per section read (3,000 records max)
+    history_page_sleep_seconds: float = 0.2  # pacing between history requests
+    audit_drain_pages: int = 10  # history requests the audit's tail fold may spend per pass
+    audit_max_pass_sections: int = 8  # adaptive sweep backlog ceiling per pass
+    audit_freshness_hours: float = 24  # re-derive a section after this long, gap or not
+    enable_chunk_pages: int = 20  # history requests per chunk of a whole-log read
+    catch_up_page_cap: int = 5  # history requests per catch-up
+    catch_up_debounce_seconds: float = 2.0  # quiet period before a catch-up re-evaluates
+    live_notice_cooldown_seconds: float = 5.0  # coalesce break notices within this window
+    bot_message_ttl_seconds: float = 30.0  # how long the bot's own messages may stay
+    repair_notice_debounce_seconds: float = 3.0  # coalesce a burst of breaches into one notice
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _run_is_dense(mask: int, start: int, end: int) -> bool:
+    """True when *mask* holds every number in ``[start..end]`` (empty run: True)."""
+    width = end - start + 1
+    return width <= 0 or mask >> start == (1 << width) - 1
+
+
+def _as_int(value: Any, default: Optional[int] = 0) -> Optional[int]:
+    """*value* as an int, or *default* when it is not int-like.
+
+    The checkpoint is re-derivable, so a poisoned Config value must never raise
+    in a listener.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _format_number(value: Optional[int]) -> str:
@@ -414,6 +414,32 @@ class Countegrity(commands.Cog):
         """
         return not bool(getattr(getattr(self.bot, "intents", None), "message_content", False))
 
+    def _stand_down(self, channel: discord.TextChannel, action: str) -> bool:
+        """True (and logged) when *action* must not run on the channel.
+
+        Without the Message Content intent every record reads as empty, so any
+        enforcement would delete real counts.
+        """
+        if not self._content_intent_missing():
+            return False
+        log.warning("Message Content intent is unavailable; cannot %s in %s", action, channel.id)
+        return True
+
+    def _frozen(self, channel: discord.TextChannel, state: Mapping[str, Any]) -> bool:
+        """True while a pending or queued repair notice freezes the channel.
+
+        Hole-in-ledger: the channel is frozen until an admin confirms the
+        repair (or until the debounced repair notice is posted for a breach
+        still queued), because the freeze is what keeps the notice -- its only
+        explanation and its repair button -- the channel's most recent message.
+        """
+        return state.get("notice") is not None or channel.id in self._repair_args
+
+    def _number_of(self, state: Mapping[str, Any], message_id: int) -> Optional[int]:
+        """The count *message_id* was recorded as, or ``None``."""
+        entries = self._entries_of(state)
+        return next((n for n, mid in entries.items() if mid == message_id), None)
+
     @staticmethod
     def _entries_of(state: dict[str, Any]) -> dict[int, int]:
         """The ledger as {number: message_id} with int keys; corrupt rows are dropped.
@@ -428,10 +454,12 @@ class Countegrity(commands.Cog):
         entries: dict[int, int] = {}
         dropped = 0
         for key, value in raw.items():
-            try:
-                entries[int(key)] = int(value)
-            except (TypeError, ValueError):
+            number = _as_int(key, None)
+            mid = _as_int(value, None)
+            if number is None or mid is None:
                 dropped += 1
+                continue
+            entries[number] = mid
         if dropped:
             log.warning("dropped %d unreadable ledger row(s) from stored state", dropped)
         return entries
@@ -449,10 +477,7 @@ class Countegrity(commands.Cog):
         corrupted or missing store file), which the sweep cannot cross and must
         re-derive from the channel log instead.
         """
-        try:
-            current = int(state.get("current", 0))
-        except (TypeError, ValueError):
-            return False
+        current = _as_int(state.get("current", 0))
         if current <= 0:
             return False
         covered = mask_of_entries(self._entries_of(state))
@@ -490,11 +515,10 @@ class Countegrity(commands.Cog):
         cache, adopted (not copied) so the live path never iterates the
         ledger; the caller must hold the channel lock to mutate it.
         """
-        try:
-            current = int(state.get("current", 0))
-            allow_same_before = int(state.get("allow_same_before", 0))
-        except (TypeError, ValueError):
-            return None
+        current = _as_int(state.get("current", 0), None)
+        allow_same_before = _as_int(state.get("allow_same_before", 0), None)
+        if current is None or allow_same_before is None:
+            return None  # unreadable: a listener must not raise, the scan heals it
         if current < 0 or allow_same_before < 0:
             return None
         store = self._store_for(channel)
@@ -523,18 +547,52 @@ class Countegrity(commands.Cog):
         return ledger
 
     @staticmethod
-    def _provable_run(store: LedgerStore, current: int) -> Optional[tuple[int, int]]:
-        """The store cache's run past *current* as ``(tip, mask)``, or ``None``.
+    @staticmethod
+    def _cache_tip(store: LedgerStore, current: int) -> Optional[int]:
+        """The store cache's tip when its run past *current* is *provable*.
 
-        Provable means the cache holds every number from ``current + 1``
-        through its own tip: the live and fold paths only ever append accepted
-        counts, so a dense run is their own work, while a sparse one is a
-        seeded or rolled-back ledger the log must stay the source for.
+        Provable means the cache holds every number from ``current + 1`` through
+        its own tip: the live and fold paths only ever append accepted counts,
+        so a dense run is their own work, while a sparse one is a seeded or
+        rolled-back ledger the log must stay the source for. The tip's *message*
+        is proven separately (see :meth:`_advance_to_proven_tip`).
         """
-        width = store.max_number - current
-        if width <= 0 or store.mask >> (current + 1) != (1 << width) - 1:
+        if store.max_number <= current:
             return None
-        return store.max_number, store.mask
+        if not _run_is_dense(store.mask, current + 1, store.max_number):
+            return None
+        return store.max_number
+
+    async def _advance_to_proven_tip(
+        self, channel: discord.TextChannel, store: LedgerStore, ledger: Ledger
+    ) -> bool:
+        """Advance *ledger* over the store cache's provable run, if there is one.
+
+        The live accept path and the folds mutate the cache under the channel
+        lock, so it routinely sits ahead of the durable scalars (a superseded
+        catch-up is cancelled at its save and leaves it there). *Advance*, not
+        jump: the checkpoint moves up to the tip message this call actually
+        fetched, and the cache's own mask is adopted only when the run still
+        reaches that row -- the cache may keep growing (or be trimmed) while the
+        fetch is in flight, and the run past the fetched tip must stay dense for
+        the checkpoint to be one the log can prove.
+        """
+        tip_number = self._cache_tip(store, ledger.current)
+        if tip_number is None:
+            return False
+        tip_mid = store.entries[tip_number]
+        tip_message = await self._fetch_or_none(channel, tip_mid)
+        if tip_message is None or store.entries.get(tip_number) != tip_mid:
+            # the tip's message is gone, or its row was trimmed away mid-flight:
+            # the run past the checkpoint is not provable, so the durable
+            # checkpoint stays the base and the log re-derives the rest
+            return False
+        if not _run_is_dense(store.mask, ledger.current + 1, tip_number):
+            return False
+        ledger.current = tip_number
+        ledger._mask = store.mask
+        ledger.last_author = self._record_from_message(tip_message).author_id
+        return True
 
     async def _live_ledger(
         self, channel: discord.TextChannel, state: dict[str, Any]
@@ -542,21 +600,13 @@ class Countegrity(commands.Cog):
         """The checkpoint as the live path must see it: the durable scalars,
         advanced to the store cache tip when that run is provable.
 
-        The cache is the live path's entry source and a fold mutates it before
-        its save wins, so the cache routinely sits ahead of the durable
-        scalars (a superseded catch-up is cancelled at its save and leaves it
-        there). Judging a new count against the stale scalars would delete the
-        very count the channel is waiting for, so the checkpoint is advanced
-        (never backwards) over the provable run. The advance is only sound
-        when the run's tip can be *proven*: fetching the tip's message both
-        recovers the author lock (the cache stores no authors) and shows the
-        count still exists. A tip that cannot be fetched -- deleted while the
-        bot was down, so no delete event rolled it back, or a fetch that failed
-        outright -- is no more provable than a deleted mid-sequence count,
-        exactly as in :meth:`_fold_from_cache`: the durable checkpoint stays
-        the base, so the incoming count is judged (and rejected) against it
-        instead of being accepted over a count that may be missing. The log is
-        left to re-derive the rest.
+        Judging a new count against the stale scalars would delete the very
+        count the channel is waiting for (see
+        :meth:`_advance_to_proven_tip`), so the checkpoint is advanced (never
+        backwards) over the provable run; when there is none, the durable
+        checkpoint is the judgement base and the incoming count is judged --
+        and rejected -- against it rather than accepted over a count that may
+        be missing.
         """
         ledger = self._ledger_from_state(channel, state)
         if ledger is None:
@@ -564,24 +614,7 @@ class Countegrity(commands.Cog):
         store = self._store_for(channel)
         if store is None:
             return ledger  # Config mode: the state carries its own ledger
-        run = self._provable_run(store, ledger.current)
-        if run is None:
-            return ledger
-        tip_number, mask = run
-        tip_mid = store.entries[tip_number]
-        tip_message = await self._fetch_or_none(channel, tip_mid)
-        if store.entries.get(tip_number) != tip_mid:
-            # the cache was trimmed while the tip was fetched: stay on the
-            # durable checkpoint and let the fold re-derive from the log
-            return ledger
-        if tip_message is None:
-            # the tip's message does not exist: the cache run past the
-            # checkpoint is not provable, so the durable checkpoint is the
-            # judgement base
-            return ledger
-        ledger.current = tip_number
-        ledger._mask = mask
-        ledger.last_author = self._record_from_message(tip_message).author_id
+        await self._advance_to_proven_tip(channel, store, ledger)
         return ledger
 
     def _visible_tip(self, channel: discord.TextChannel, state: dict[str, Any]) -> int:
@@ -595,16 +628,14 @@ class Countegrity(commands.Cog):
         them against the lagging scalars would freeze the channel behind a
         repair notice instead.
         """
-        try:
-            current = int(state.get("current", 0))
-        except (TypeError, ValueError):
-            return 0
+        current = _as_int(state.get("current", 0))
         ledger = self._ledger_from_state(channel, state)
         if ledger is None:
             return current
         store = self._store_for(channel)
-        run = self._provable_run(store, ledger.current) if store is not None else None
-        return run[0] if run is not None else ledger.current
+        if store is None:
+            return ledger.current  # Config mode: the state's own count is the tip
+        return self._cache_tip(store, ledger.current) or ledger.current
 
     def _state_from_ledger(
         self, state: dict[str, Any], ledger: Ledger, last_message_id: Optional[int] = None
@@ -626,7 +657,7 @@ class Countegrity(commands.Cog):
             new_state["ledger"] = ledger.entries
             new_state["_mask"] = ledger.mask
         else:
-            new_state["ledger"] = {str(n): mid for n, mid in ledger.entries.items()}
+            new_state["ledger"] = self._string_keys(ledger.entries)
         return new_state
 
     def _mark_sections_verified(self, state: dict[str, Any], current: int) -> None:
@@ -649,10 +680,20 @@ class Countegrity(commands.Cog):
         audit["sections"] = sections
         state["audit"] = audit
 
-    async def _get_state(self, channel: discord.TextChannel) -> Optional[dict[str, Any]]:
-        """The channel state with the ledger as a string-keyed mapping (the
-        Config-era view, for callers that snapshot or inspect it)."""
+    @staticmethod
+    def _string_keys(entries: Mapping[int, int]) -> dict[str, int]:
+        """Ledger rows as the string-keyed mapping Config holds."""
+        return {str(n): mid for n, mid in entries.items()}
 
+    async def _get_state(
+        self, channel: discord.TextChannel, *, fast: bool = False
+    ) -> Optional[dict[str, Any]]:
+        """The channel state, or ``None`` when counting is not enabled here.
+
+        In store mode the store cache is attached as ``ledger``: by reference
+        when *fast* (the live paths), as a string-keyed copy otherwise -- the
+        Config-era view, which no live row may mutate under.
+        """
         channels = await self.config.guild(channel.guild).channels()
         raw = channels.get(str(channel.id))
         if raw is None:
@@ -672,33 +713,13 @@ class Countegrity(commands.Cog):
         state = dict(raw)
         state.pop("ledger", None)
         state.pop("_mask", None)
-        state["ledger"] = {str(n): mid for n, mid in store.entries.items()}
+        state["ledger"] = store.entries if fast else self._string_keys(store.entries)
         state["_mask"] = store.mask  # already-known bitset for _save_state
         return state
 
     async def _get_state_fast(self, channel: discord.TextChannel) -> Optional[dict[str, Any]]:
-        """The channel state with the store cache attached by reference: the
-        O(1) view for the live paths, which never materialize the ledger."""
-
-        channels = await self.config.guild(channel.guild).channels()
-        raw = channels.get(str(channel.id))
-        if raw is None:
-            return None
-        if not self._store_mode():
-            return raw
-        store = self._store_for(channel)
-        await store.ensure_loaded()
-        legacy = raw.get("ledger")
-        if legacy and not store.entries:
-            await store.replace_all(self._entries_of({"ledger": legacy}))
-            scalars = {k: v for k, v in raw.items() if k not in ("ledger", "_mask")}
-            await self._save_state(channel, scalars)
-        state = dict(raw)
-        state.pop("ledger", None)
-        state.pop("_mask", None)
-        state["ledger"] = store.entries  # the cache, by reference (no copy)
-        state["_mask"] = store.mask
-        return state
+        """The O(1) view for the live paths (see :meth:`_get_state`)."""
+        return await self._get_state(channel, fast=True)
 
     async def _save_state(self, channel: discord.TextChannel, state: dict[str, Any]) -> None:
         store = self._store_for(channel) if self._store_mode() else None
@@ -755,18 +776,40 @@ class Countegrity(commands.Cog):
         except (discord.Forbidden, discord.HTTPException):
             return None
 
-    async def _event_channel(self, channel_id: int) -> Optional[discord.TextChannel]:
-        """The counting channel for a raw event, or ``None`` (not a counting text channel, or the cog is disabled there)."""
-        channel = self.bot.get_channel(channel_id)
-        if (
-            channel is None
-            or not isinstance(channel, discord.TextChannel)
-            or channel.guild is None
-        ):
-            return None
-        if await self.bot.cog_disabled_in_guild(self, channel.guild):
+    async def _deletion_channel(self, channel_id: int) -> Optional[discord.TextChannel]:
+        """The counting channel a deletion event applies to, or ``None``.
+
+        A mid-wipe channel is excluded: its deletions are the cog's own
+        truncation, not traffic to reconcile.
+        """
+        channel = await self._event_channel(channel_id)
+        if channel is None or channel.id in self._repairing:
             return None
         return channel
+
+    async def _event_channel(self, channel_id: int) -> Optional[discord.TextChannel]:
+        """The counting channel for a raw event, or ``None`` (not a counting text channel, or the cog is disabled there)."""
+        channel = self._text_channel(channel_id)
+        if channel is None or await self.bot.cog_disabled_in_guild(self, channel.guild):
+            return None
+        return channel
+
+    def _text_channel(self, channel_id: int) -> Optional[discord.TextChannel]:
+        """The guild text channel behind *channel_id*, or ``None`` (a stale
+        state entry can name a channel that is gone or of another type)."""
+        channel = self.bot.get_channel(int(channel_id))
+        if not isinstance(channel, discord.TextChannel) or channel.guild is None:
+            return None
+        return channel
+
+    async def _author_of(
+        self, channel: discord.TextChannel, message_id: Optional[int]
+    ) -> Optional[int]:
+        """The author of *message_id*, or ``None`` when it is gone or unknown."""
+        if message_id is None:
+            return None
+        message = await self._fetch_or_none(channel, message_id)
+        return None if message is None else message.author.id
 
     # ------------------------------------------------------------------ #
     # events
@@ -794,20 +837,14 @@ class Countegrity(commands.Cog):
     async def _handle_message(self, message: discord.Message) -> None:
         """Process one message under the channel lock (the testable core)."""
         channel = message.channel  # type: ignore[attr-defined]  # TextChannel by caller
-        if self._content_intent_missing():
-            log.warning(
-                "Message Content intent is unavailable; standing down in %s", channel.id
-            )
+        if self._stand_down(channel, "enforce counting"):
             return
         state = await self._get_state_fast(channel)
         if state is None:
             return
-        if state.get("notice") is not None or channel.id in self._repair_args:
-            # Hole-in-ledger: the channel is frozen until an admin confirms
-            # the repair (or until the debounced repair notice is posted for a
-            # breach still queued). The repair notice is the channel's most
-            # recent message, so every other message is blocked to keep it
-            # there.
+        if self._frozen(channel, state):
+            # every message is blocked while the freeze holds, so the repair
+            # notice stays the channel's most recent one
             await self._delete_message(message)
             return
         ledger = await self._live_ledger(channel, state)
@@ -837,11 +874,9 @@ class Countegrity(commands.Cog):
         rolls back instead (see :meth:`_drop_deleted_tip`). A deleted repair
         notice is re-posted on the spot, since its id matches no ledger row.
         """
-        channel = await self._event_channel(payload.channel_id)
+        channel = await self._deletion_channel(payload.channel_id)
         if channel is None:
             return
-        if channel.id in self._repairing:
-            return  # mid-wipe: these deletions are ours
         pending = self._pending_enables.get(channel.id)
         if pending is not None and await pending.record(PendingEvent.delete(payload.message_id)):
             return  # a counted message deleted mid-validation refuses the enable
@@ -860,11 +895,9 @@ class Countegrity(commands.Cog):
         duplicate. Newest-first, so a purged suffix rolls back exactly like the
         same deletions arriving one at a time.
         """
-        channel = await self._event_channel(payload.channel_id)
+        channel = await self._deletion_channel(payload.channel_id)
         if channel is None:
             return
-        if channel.id in self._repairing:
-            return  # mid-wipe: these deletions are ours
         pending = self._pending_enables.get(channel.id)
         if pending is not None and await pending.record(
             *[PendingEvent.delete(message_id) for message_id in payload.message_ids]
@@ -875,20 +908,22 @@ class Countegrity(commands.Cog):
                 await self._handle_deleted_message(channel, message_id)
 
     async def _handle_deleted_message(self, channel: discord.TextChannel, message_id: int) -> None:
-        """Reconcile the checkpoint with one deleted message (lock held)."""
+        """Reconcile the checkpoint with one deleted message (lock held).
+
+        A deletion of the pending repair notice's own message (a mod, a purge,
+        automod) is re-posted on the spot: its id matches no ledger row, so it
+        would otherwise be passed over and the freeze would stay silent until
+        the next audit pass. A deletion of an edit notice's *offender* message
+        resolves the notice (see :meth:`_drop_deleted_tip`).
+        """
         state = await self._get_state(channel)
         if state is None:
             return
         notice = state.get("notice")
         if notice is not None and notice.get("message_id") == message_id:
-            # The pending repair notice's own message was deleted (a mod,
-            # a purge, automod). Its id matches no ledger row, so it would
-            # otherwise be passed over and the freeze would stay silent
-            # until the next audit pass: re-post it on the spot.
             await self._ensure_notice_visible(channel, state)
             return
-        entries = self._entries_of(state)
-        number = next((n for n, mid in entries.items() if mid == message_id), None)
+        number = self._number_of(state, message_id)
         if number is None:
             return
         # Judge against the *visible* tip, not the durable scalar: the scalars
@@ -900,14 +935,7 @@ class Countegrity(commands.Cog):
         if number == tip:
             await self._drop_deleted_tip(channel, state, number)
             return
-        self._queue_repair_notice(
-            channel,
-            {
-                "missing_number": number,
-                "known_good": number - 1,
-                "anchor_message_id": entries.get(number - 1),
-            },
-        )
+        self._queue_repair_notice(channel, self._breach(state, number))
 
     @commands.Cog.listener("on_raw_message_edit")
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
@@ -922,12 +950,9 @@ class Countegrity(commands.Cog):
         channel = await self._event_channel(payload.channel_id)
         if channel is None:
             return
-        if self._content_intent_missing():
-            # every fetched message reads as empty: an edit on the tip would
-            # be "enforced" away, deleting real counts
-            log.warning(
-                "Message Content intent is unavailable; standing down in %s", channel.id
-            )
+        # every fetched message would read as empty: an edit on the tip would
+        # be "enforced" away, deleting real counts
+        if self._stand_down(channel, "check the edited tip"):
             return
         pending = self._pending_enables.get(channel.id)
         if pending is not None and await pending.record(PendingEvent.edit(payload.message_id)):
@@ -973,8 +998,7 @@ class Countegrity(commands.Cog):
                             offender_ids=(offender_id,),
                         )
                 return
-            entries = self._entries_of(state)
-            number = next((n for n, mid in entries.items() if mid == payload.message_id), None)
+            number = self._number_of(state, payload.message_id)
             if number is None:
                 return
             message = await self._fetch_or_none(channel, payload.message_id)
@@ -997,17 +1021,7 @@ class Countegrity(commands.Cog):
                     offender_ids=(record.author_id,),
                 )
                 return
-            self._queue_repair_notice(
-                channel,
-                {
-                    "missing_number": number,
-                    "known_good": number - 1,
-                    "kind": "edit",
-                    "offender_message_id": payload.message_id,
-                    "offender_id": record.author_id,
-                    "anchor_message_id": entries.get(number - 1),
-                },
-            )
+            self._queue_repair_notice(channel, self._breach(state, number, edited_message=message))
 
     @commands.Cog.listener("on_guild_channel_delete")
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
@@ -1050,18 +1064,16 @@ class Countegrity(commands.Cog):
         self-deletes after the bot-message TTL. Only *offender_ids* may be
         pinged.
         """
-        now = time.monotonic()
         cooldown = self.tuning.live_notice_cooldown_seconds
         mentions = self._allowed_mentions_for(offender_ids)
         previous = self._live_notices.get(channel.id)
         if previous is not None:
             message, posted = previous
-            if now - posted < cooldown:
+            if time.monotonic() - posted < cooldown:
                 # coalesce into the standing notice
                 with contextlib.suppress(discord.HTTPException):
                     await message.edit(content=text, allowed_mentions=mentions)
-                    self._live_notices[channel.id] = (message, now)
-                    self._schedule_notice_cleanup(channel, message)
+                    self._set_live_notice(channel, message)
                     return
         try:
             message = await channel.send(text, silent=True, allowed_mentions=mentions)
@@ -1072,7 +1084,16 @@ class Countegrity(commands.Cog):
                 channel.guild.id,
             )
             return
-        self._live_notices[channel.id] = (message, now)
+        self._set_live_notice(channel, message)
+
+    def _live_notice(self, channel: discord.TextChannel) -> Optional[discord.Message]:
+        """The channel's standing live notice, if one is still within its TTL."""
+        entry = self._live_notices.get(channel.id)
+        return None if entry is None else entry[0]
+
+    def _set_live_notice(self, channel: discord.TextChannel, message: discord.Message) -> None:
+        """Make *message* the channel's standing notice and (re)arm its cleanup."""
+        self._live_notices[channel.id] = (message, time.monotonic())
         self._schedule_notice_cleanup(channel, message)
 
     @staticmethod
@@ -1106,8 +1127,8 @@ class Countegrity(commands.Cog):
         task = asyncio.current_task()
         try:
             await asyncio.sleep(self.tuning.bot_message_ttl_seconds)
-            entry = self._live_notices.get(channel.id)
-            if entry is None or entry[0].id != message.id:
+            standing = self._live_notice(channel)
+            if standing is None or standing.id != message.id:
                 return  # a valid count cleared it, or a newer notice replaced it
             self._live_notices.pop(channel.id, None)
             await self._delete_message(message)
@@ -1119,11 +1140,11 @@ class Countegrity(commands.Cog):
             self._drop_task_if_ours(self._notice_cleanup_tasks, channel.id, task)
 
     async def _clear_stale_live_notice(self, channel: discord.TextChannel) -> None:
-        previous = self._live_notices.pop(channel.id, None)
+        message = self._live_notice(channel)
+        self._live_notices.pop(channel.id, None)
         self._cancel_notice_cleanup(channel.id)
-        if previous is None:
+        if message is None:
             return
-        message, _ = previous
         with contextlib.suppress(discord.HTTPException, discord.Forbidden):
             await message.delete()
 
@@ -1186,27 +1207,12 @@ class Countegrity(commands.Cog):
         channel whose log still moved while it read is restored only once the
         whole unread tail is folded into the derivation, so the first live
         counts are judged against the true tip instead of being deleted as gap
-        jumps. Folds in bounded pages; the lock is held by the caller so no live
-        traffic can outrun it.
-
-        Read-only (``enforce=False``): the recovery is documented to delete
-        nothing, so the unvalidated tail is folded for its checkpoint only --
-        its violations are left for the daily sweep to enforce, never deleted
-        on sight by the recovery.
+        jumps. Folds in bounded pages until the log is covered; the lock is
+        held by the caller so no live traffic can outrun it. Read-only
+        (``enforce=False``): the recovery is documented to delete nothing, so
+        its violations are left for the daily sweep to enforce.
         """
-        while True:
-            snapshot = await self._get_state(channel)
-            if (
-                snapshot is None
-                or snapshot.get("last_message_id") is None
-                or snapshot.get("notice") is not None
-            ):
-                return
-            more = await self._fold_tail(
-                channel, snapshot, page_cap=self.tuning.catch_up_page_cap, enforce=False
-            )
-            if not more:
-                return
+        await self._drain_tail(channel, page_cap=None, enforce=False)
 
     async def _fold_tail(
         self,
@@ -1230,8 +1236,7 @@ class Countegrity(commands.Cog):
         restored a lost ledger) use it; the daily sweep enforces what they
         leave behind.
         """
-        if self._content_intent_missing():
-            log.warning("Message Content intent is unavailable; not folding %s", channel.id)
+        if self._stand_down(channel, "fold the tail"):
             return False
         # An edit restored while the bot was down sits outside the fold
         # window: verify the noticed message directly so the repair notice
@@ -1255,26 +1260,43 @@ class Countegrity(commands.Cog):
         if ledger is None:
             log.warning("skipping catch-up in %s: stored checkpoint is unreadable", channel.id)
             return False
-        violations: list[tuple[Record, Verdict]] = []
-        for record in records:
-            verdict = ledger.ingest(record)
-            if verdict.is_violation:
-                violations.append((record, verdict))
-        if enforce:
-            stale = await self._stale_bot_message_ids(channel, records, snapshot)
-            to_delete = [record.message_id for record, _verdict in violations] + stale
-            if to_delete:
-                await self._delete_message_ids(channel, to_delete)
-        # The repair notice must stay the channel's most recent message:
-        # while one is pending the violations are still cleaned up, but no
-        # transient notice is posted on top of it.
-        if enforce and violations and snapshot.get("notice") is None:
-            await self._post_catch_up_notice(channel, violations, ledger.next_expected)
+        await self._settle_records(channel, snapshot, ledger, records, enforce=enforce)
         new_state = self._state_from_ledger(
             snapshot, ledger, last_message_id=records[-1].message_id
         )
         await self._save_state_if_unchanged(channel, snapshot, new_state)
         return bool(truncated)
+
+    async def _settle_records(
+        self,
+        channel: discord.TextChannel,
+        snapshot: dict[str, Any],
+        ledger: Ledger,
+        records: list[Record],
+        *,
+        enforce: bool,
+    ) -> None:
+        """Replay *records* into *ledger* and enforce on what breaks it.
+
+        Every violation is deleted -- the records are all newer than the
+        checkpoint, so none backs a recorded count -- along with our own
+        messages past the bot-message TTL, and one transient notice names the
+        offenders. A pending repair notice must stay the channel's most recent
+        message, so no transient notice is posted on top of it.
+        """
+        violations: list[tuple[Record, Verdict]] = []
+        for record in records:
+            verdict = ledger.ingest(record)
+            if verdict.is_violation:
+                violations.append((record, verdict))
+        if not enforce:
+            return
+        stale = await self._stale_bot_message_ids(channel, records, snapshot)
+        to_delete = [record.message_id for record, _verdict in violations] + stale
+        if to_delete:
+            await self._delete_message_ids(channel, to_delete)
+        if violations and snapshot.get("notice") is None:
+            await self._post_catch_up_notice(channel, violations, ledger.next_expected)
 
     async def _fold_from_cache(
         self,
@@ -1312,47 +1334,13 @@ class Countegrity(commands.Cog):
         ledger = self._ledger_from_state(channel, snapshot)
         if ledger is None:
             return False
-        run = self._provable_run(store, ledger.current)
-        if run is None:
-            # nothing to absorb, or a sparse run: a seeded or rolled-back
-            # ledger means the log must stay the source for what is recorded
-            # above the checkpoint, so the history fold still reverifies
+        if not await self._advance_to_proven_tip(channel, store, ledger):
+            # nothing to absorb, or the run is not provable: a seeded or
+            # rolled-back ledger (or a cache tip whose message is gone) means
+            # the log must stay the source for what is recorded above the
+            # checkpoint, so the history fold still reverifies it
             return None
-        tip_number, _mask = run
-        tip_mid = store.entries[tip_number]
-        tip_message = await self._fetch_or_none(channel, tip_mid)
-        if tip_message is None:
-            # A cache tip whose message is gone must never be trusted: leave
-            # it to the history fold (which will replay the tail and surface
-            # the breach) rather than persist a checkpoint the log cannot
-            # prove.
-            return None
-        # The cache may keep advancing while the tip message is fetched; the
-        # jump can only prove up to the message this fold actually fetched,
-        # so snap the absorbed prefix there and fold the rest from the log.
-        entries = store.entries
-        if entries.get(tip_number) != tip_mid:
-            # the fetched tip was trimmed away mid-flight: fall through to
-            # the history fold, which re-derives whatever the cache believes
-            return None
-        absorbed = tip_number
-        mask = (
-            store.mask
-            if store.max_number == absorbed
-            else mask_of_entries({n: m for n, m in entries.items() if n <= absorbed})
-        )
-        # The run from the checkpoint through the fetched tip must stay dense
-        # (a rollback or trim that raced the fetch leaves the log to derive
-        # the rest, exactly like a sparse seeded cache).
-        if (
-            absorbed <= ledger.current
-            or mask >> (ledger.current + 1) != (1 << (absorbed - ledger.current)) - 1
-        ):
-            return None
-        mid = entries.get(absorbed)
-        ledger.current = absorbed
-        ledger.last_author = self._record_from_message(tip_message).author_id
-        ledger._mask = mask
+        mid = store.entries[ledger.current]
         # Traffic may sit past the cache tip (a quiet channel's backlog, or
         # an accept that raced the tip fetch): fold one history page beyond
         # it so a drain reaches the truth on this pass, and report truncation
@@ -1361,20 +1349,7 @@ class Countegrity(commands.Cog):
         # checkpoint. The jump and the probe fold persist in one save, so the
         # merge guard still compares against this fold's original snapshot.
         records, truncated, _ = await self._read_history(channel, after=mid, page_cap=1)
-        violations: list[tuple[Record, Verdict]] = []
-        for record in records:
-            verdict = ledger.ingest(record)
-            if verdict.is_violation:
-                violations.append((record, verdict))
-        stale = await self._stale_bot_message_ids(channel, records, snapshot)
-        to_delete = [record.message_id for record, _verdict in violations] + stale
-        if to_delete and enforce:
-            await self._delete_message_ids(channel, to_delete)
-        # The repair notice must stay the channel's most recent message:
-        # while one is pending the violations are still cleaned up, but no
-        # transient notice is posted on top of it.
-        if enforce and violations and snapshot.get("notice") is None:
-            await self._post_catch_up_notice(channel, violations, ledger.next_expected)
+        await self._settle_records(channel, snapshot, ledger, records, enforce=enforce)
         last_message_id = records[-1].message_id if records else mid
         new_state = self._state_from_ledger(snapshot, ledger, last_message_id=last_message_id)
         if not await self._save_state_if_unchanged(channel, snapshot, new_state):
@@ -1473,8 +1448,8 @@ class Countegrity(commands.Cog):
                 continue
             channels = await self.config.guild(guild).channels()
             for channel_id in channels:
-                channel = self.bot.get_channel(int(channel_id))
-                if channel is None or not isinstance(channel, discord.TextChannel):
+                channel = self._text_channel(channel_id)
+                if channel is None:
                     continue
                 try:
                     await self._audit_channel(channel)
@@ -1494,15 +1469,14 @@ class Countegrity(commands.Cog):
         """
         drain_pages = self.tuning.audit_drain_pages if drain_pages is None else drain_pages
         read_pages = self.tuning.audit_read_pages if read_pages is None else read_pages
-        if self._content_intent_missing():
-            # every history record reads as empty: the sweep would derive an
-            # empty log and delete the whole channel
-            log.warning("Message Content intent is unavailable; skipping audit of %s", channel.id)
+        # every history record would read as empty: the sweep would derive an
+        # empty log and delete the whole channel
+        if self._stand_down(channel, "audit"):
             return
         state = await self._get_state(channel)
         if state is None:
             return
-        if state.get("notice") is not None or channel.id in self._repair_args:
+        if self._frozen(channel, state):
             # A repair notice freezes the channel; its remaining audit duties
             # are to clear an edit notice once the author restored the message
             # (a restore that happened while the cog was down), and to restore
@@ -1528,7 +1502,7 @@ class Countegrity(commands.Cog):
         state = await self._get_state(channel)
         if state is None:
             return
-        if state.get("notice") is not None or channel.id in self._repair_args:
+        if self._frozen(channel, state):
             return  # a live event froze the channel while the drain ran
         audit = state.get("audit") or {}
         current = int(state.get("current", 0))
@@ -1537,34 +1511,41 @@ class Countegrity(commands.Cog):
             state = await self._get_state(channel)
             if state is None:
                 return
-            if state.get("notice") is not None or channel.id in self._repair_args:
+            if self._frozen(channel, state):
                 return
             if not await self._audit_section(channel, state, read_pages=read_pages):
                 return
 
-    async def _drain_tail(self, channel: discord.TextChannel, *, page_cap: int) -> None:
+    async def _drain_tail(
+        self,
+        channel: discord.TextChannel,
+        *,
+        page_cap: Optional[int],
+        enforce: bool = True,
+    ) -> None:
         """Fold everything newer than the checkpoint into the ledger.
 
-        The old daily pass rebuilt the whole log once a day, so a long
-        offline backlog only caught up while the channel stayed short enough
-        to read in one pass. The audit instead drains the tail in bounded
-        pages on every pass: a quiet channel that fell behind while the bot
-        was down still catches up without waiting for traffic to arm a
-        catch-up.
+        The old daily pass rebuilt the whole log once a day, so a long offline
+        backlog only caught up while the channel stayed short enough to read in
+        one pass. This instead drains the tail in ``catch_up_page_cap``-page
+        bites, for at most *page_cap* pages (``None``: until the log is
+        covered): the audit calls it on every pass, so a quiet channel that
+        fell behind while the bot was down still catches up without waiting for
+        traffic to arm a catch-up, and the checkpoint recovery calls it after a
+        re-derivation, deleting nothing (``enforce=False``).
         """
-        budget = page_cap
-        while budget > 0:
+        remaining = page_cap
+        while remaining is None or remaining > 0:
             snapshot = await self._get_state_fast(channel)
-            if (
-                snapshot is None
-                or snapshot.get("last_message_id") is None
-                or snapshot.get("notice") is not None
-            ):
+            if snapshot is None or snapshot.get("last_message_id") is None:
                 return
-            used = min(self.tuning.catch_up_page_cap, budget)
-            budget -= used
-            more = await self._fold_tail(channel, snapshot, page_cap=used)
-            if not more:
+            if snapshot.get("notice") is not None:
+                return  # a repair notice freezes the channel: the fold is pointless
+            used = self.tuning.catch_up_page_cap
+            if remaining is not None:
+                used = min(used, remaining)
+                remaining -= used
+            if not await self._fold_tail(channel, snapshot, page_cap=used, enforce=enforce):
                 return
 
     async def _recover_unproven_checkpoint(
@@ -1590,12 +1571,8 @@ class Countegrity(commands.Cog):
         intact channel on a repair that deletes every real count above the
         checkpoint.
         """
-        try:
-            stored_limit = int(state.get("allow_same_before", 0))
-            recorded = int(state.get("current", 0))
-        except (TypeError, ValueError):
-            stored_limit = 0
-            recorded = 0
+        stored_limit = _as_int(state.get("allow_same_before", 0))
+        recorded = _as_int(state.get("current", 0))
         validator, failed = await self._stream_log(channel, allow_same_before=stored_limit)
         if failed:
             return  # a failed read proves nothing: retry next pass
@@ -1615,10 +1592,7 @@ class Countegrity(commands.Cog):
                     recorded,
                 )
                 await self._raise_notice(
-                    channel,
-                    missing_number=reach + 1,
-                    known_good=reach,
-                    anchor_message_id=permissive.entries.get(reach),
+                    channel, **self._breach(state, reach + 1, entries=permissive.entries)
                 )
                 return
             # Exactly the recorded tip is unproven: it leaves no hole (nothing
@@ -1637,7 +1611,7 @@ class Countegrity(commands.Cog):
             # the re-derived rows may rewrite mids below the old tip, so hand
             # the store string-keyed rows: the untrusted sync fingerprints the
             # shared prefix instead of trusting the kept rows
-            new_state["ledger"] = {str(n): mid for n, mid in ledger.entries.items()}
+            new_state["ledger"] = self._string_keys(ledger.entries)
             new_state.pop("_mask", None)
         if await self._save_state_if_unchanged(channel, state, new_state):
             log.warning(
@@ -1657,8 +1631,7 @@ class Countegrity(commands.Cog):
         gracefully, oldest-first, over a few rotations).
         """
         size = self.tuning.audit_section_size
-        next_top = audit.get("next_top")
-        top = current if not (0 < (next_top or 0) <= current) else next_top
+        top = walk_top(audit.get("next_top"), current)
         remaining = (top + size - 1) // size
         cycles_left = max(1, int((24 * 3600) / self.tuning.audit_pass_interval_seconds))
         per_pass = (remaining + cycles_left - 1) // cycles_left
@@ -1746,12 +1719,7 @@ class Countegrity(commands.Cog):
                 )
                 if known_good is None:
                     return False  # a partial read proves nothing: retry later
-                await self._raise_notice(
-                    channel,
-                    missing_number=known_good + 1,
-                    known_good=known_good,
-                    anchor_message_id=entries.get(known_good) if known_good > 0 else None,
-                )
+                await self._raise_notice(channel, **self._breach(state, known_good + 1))
                 return False
             last_author = anchor.author.id
         # The top section reads on through the recorded tip (and past it, so
@@ -1807,7 +1775,7 @@ class Countegrity(commands.Cog):
                 # The newest recorded count is unproven: nothing above it
                 # depends on it, so the ledger below stays provable and the
                 # count can simply be written again — no recovery involved.
-                source, offender_message = await self._breach_source(channel, state, end)
+                offender_message = await self._edited_message(channel, state, end)
                 news = self._merge_span_state(
                     state,
                     entries,
@@ -1821,7 +1789,7 @@ class Countegrity(commands.Cog):
                 # The edited tip's message no longer backs a ledger entry, so
                 # auto-enforcement deletes it once the rollback is persisted
                 # (the delete event then finds nothing recorded for it).
-                if source == "edit" and offender_message is not None:
+                if offender_message is not None:
                     await self._delete_message(offender_message)
                     offender_id = self._record_from_message(offender_message).author_id
                     await self._post_live_notice(
@@ -1830,29 +1798,13 @@ class Countegrity(commands.Cog):
                         offender_ids=(offender_id,),
                     )
                 return False
-            anchor_id = entries.get(known_good)
-            source, offender_message = await self._breach_source(channel, state, missing_number)
-            if source == "edit" and offender_message is not None:
-                # The count's message still exists but no longer reads as its
-                # number (an edit the cog missed): name the author so they can
-                # undo it instead of jumping straight to truncation.
-                record = self._record_from_message(offender_message)
-                await self._raise_notice(
-                    channel,
-                    missing_number=missing_number,
-                    known_good=known_good,
-                    kind="edit",
-                    offender_message_id=offender_message.id,
-                    offender_id=record.author_id,
-                    anchor_message_id=anchor_id,
-                )
-            else:
-                await self._raise_notice(
-                    channel,
-                    missing_number=missing_number,
-                    known_good=known_good,
-                    anchor_message_id=anchor_id,
-                )
+            # A recorded message that still exists but no longer reads as its
+            # number (an edit the cog missed) is reported as such, naming the
+            # author so they can undo it instead of jumping to truncation.
+            offender_message = await self._edited_message(channel, state, missing_number)
+            await self._raise_notice(
+                channel, **self._breach(state, missing_number, edited_message=offender_message)
+            )
             return False
         # The section re-derived the recorded ledger: persist it (and the tip
         # fields when this is the newest section) and advance the walk.
@@ -1943,7 +1895,7 @@ class Countegrity(commands.Cog):
                 merged[n] = mid
         if self._store_mode():
             if changed:
-                out["ledger"] = {str(n): mid for n, mid in merged.items()}
+                out["ledger"] = self._string_keys(merged)
                 out.pop("_mask", None)
             else:
                 # the section re-derived exactly the recorded rows: the store
@@ -1951,7 +1903,7 @@ class Countegrity(commands.Cog):
                 out.pop("ledger", None)
                 out.pop("_mask", None)
         else:
-            out["ledger"] = {str(n): mid for n, mid in merged.items()}
+            out["ledger"] = self._string_keys(merged)
         if replace_tip:
             out["current"] = ledger.current
             out["last_author"] = ledger.last_author
@@ -1959,24 +1911,19 @@ class Countegrity(commands.Cog):
                 out["last_message_id"] = last_message_id
         return out
 
-    async def _breach_source(
-        self,
-        channel: discord.TextChannel,
-        state: dict[str, Any],
-        missing_number: int,
-    ) -> tuple[str, Optional[discord.Message]]:
-        """How is *missing_number* broken: its message edited away or gone?
+    async def _edited_message(
+        self, channel: discord.TextChannel, state: dict[str, Any], number: int
+    ) -> Optional[discord.Message]:
+        """The count *number*'s recorded message, when it still exists.
 
-        Returns ``("edit", message)`` when the recorded message still exists
-        but no longer reads as its count, else ``("delete", None)``.
+        Its existence is what tells an edit away from a deletion: a breach whose
+        message can still be fetched was edited until it no longer reads as its
+        count, which the repair notices name so the author can undo it.
         """
-        message_id = self._entries_of(state).get(missing_number)
+        message_id = self._entries_of(state).get(number)
         if message_id is None:
-            return "delete", None
-        message = await self._fetch_or_none(channel, message_id)
-        if message is None:
-            return "delete", None
-        return "edit", message
+            return None
+        return await self._fetch_or_none(channel, message_id)
 
     async def _proven_anchor_below(
         self, channel: discord.TextChannel, state: dict[str, Any], missing_number: int
@@ -2152,9 +2099,9 @@ class Countegrity(commands.Cog):
                 # stop the read short. Bot records never trigger it: a bot can
                 # post any number at any time.
                 number = (
-                    None
-                    if stop_above is None or record.is_bot or record.webhook_id is not None
-                    else parse_count(record.content)
+                    parse_count(record.content)
+                    if stop_above is not None and record.is_countable
+                    else None
                 )
                 if (
                     number is not None
@@ -2243,20 +2190,67 @@ class Countegrity(commands.Cog):
         """
         entries = self._entries_of(state)
         anchor_id = entries.get(number - 1)
-        last_author = None
-        if anchor_id is not None:
-            anchor = await self._fetch_or_none(channel, anchor_id)
-            if anchor is not None:
-                last_author = anchor.author.id
+        last_author = await self._author_of(channel, anchor_id)
         notice = state.get("notice") or {}
         if notice and notice.get("missing_number") == number:
             await self._resolve_notice(channel, state)  # the noticed count is gone
-        state["current"] = number - 1
-        state["last_author"] = last_author
-        state["last_message_id"] = anchor_id
-        state["ledger"] = {str(n): mid for n, mid in entries.items() if n < number}
-        state.pop("_mask", None)  # the stale mask no longer matches: re-derive
+        self._roll_back_state(
+            state, number - 1, last_author=last_author, last_message_id=anchor_id
+        )
         await self._save_state(channel, state)
+
+    def _roll_back_state(
+        self,
+        state: dict[str, Any],
+        known_good: int,
+        *,
+        last_author: Optional[int],
+        last_message_id: Optional[int],
+    ) -> None:
+        """Roll *state* (and its ledger rows) back to a proven count.
+
+        The rows go to Config string-keyed and without the cached mask: they
+        are re-derived rather than the live path's own accepts, so the store's
+        sync fingerprints the kept mids instead of trusting them.
+        """
+        state["current"] = known_good
+        state["last_author"] = last_author
+        state["last_message_id"] = last_message_id
+        state["ledger"] = self._string_keys(
+            {n: mid for n, mid in self._entries_of(state).items() if n <= known_good}
+        )
+        state.pop("_mask", None)  # the stale mask no longer matches: re-derive
+
+    def _breach(
+        self,
+        state: Mapping[str, Any],
+        missing_number: int,
+        *,
+        edited_message: Optional[discord.Message] = None,
+        entries: Optional[Mapping[int, int]] = None,
+    ) -> dict[str, Any]:
+        """The repair a count the log no longer proves needs.
+
+        *edited_message* is that count's message still sitting in the channel
+        (an edit the cog missed), which the repair names so the author can undo
+        the edit instead of confirming a truncation. *entries* overrides the
+        state's ledger rows for the anchor lookup (the recovery passes its own
+        re-derived rows, which the state does not carry yet).
+        """
+        if entries is None:
+            entries = self._entries_of(state)
+        known_good = missing_number - 1
+        breach: dict[str, Any] = {
+            "missing_number": missing_number,
+            "known_good": known_good,
+            # count 1's anchor is the empty channel itself: no message to prove
+            "anchor_message_id": entries.get(known_good) if known_good > 0 else None,
+        }
+        if edited_message is not None:
+            breach["kind"] = "edit"
+            breach["offender_message_id"] = edited_message.id
+            breach["offender_id"] = self._record_from_message(edited_message).author_id
+        return breach
 
     def _queue_repair_notice(self, channel: discord.TextChannel, breach: dict[str, Any]) -> None:
         """Coalesce a burst of breaches into one repair notice.
@@ -2289,11 +2283,8 @@ class Countegrity(commands.Cog):
         recorded message to resume from, so only the log can say where the
         channel can safely continue.
         """
-        try:
-            missing_number = int(breach["missing_number"])
-        except (KeyError, TypeError, ValueError):
-            return breach
-        if missing_number <= 1:
+        missing_number = _as_int(breach.get("missing_number"), None)
+        if missing_number is None or missing_number <= 1:
             return breach
         state = await self._get_state_fast(channel)
         if state is None:
@@ -2303,13 +2294,7 @@ class Countegrity(commands.Cog):
             # a partial read proves nothing, and an intact anchor needs no
             # adjustment: keep the breach as the caller described it
             return breach
-        return {
-            "missing_number": known_good + 1,
-            "known_good": known_good,
-            "anchor_message_id": (
-                self._entries_of(state).get(known_good) if known_good > 0 else None
-            ),
-        }
+        return self._breach(state, known_good + 1)
 
     async def _run_repair_notice(self, channel: discord.TextChannel) -> None:
         task = asyncio.current_task()
@@ -2391,8 +2376,7 @@ class Countegrity(commands.Cog):
                     return  # same breach, already announced and at the bottom
             await self._resolve_notice(channel, state)
         if anchor_message_id is not None and anchor_author is None:
-            anchor = await self._fetch_or_none(channel, anchor_message_id)
-            anchor_author = anchor.author.id if anchor is not None else None
+            anchor_author = await self._author_of(channel, anchor_message_id)
         view = WipeConfirmationView(self)
         if kind == "edit":
             text = self._edit_notice_text(
@@ -2570,8 +2554,8 @@ class Countegrity(commands.Cog):
                 notice = state.get("notice")
                 if not notice:
                     continue
-                channel = self.bot.get_channel(int(channel_id))
-                if channel is None or not isinstance(channel, discord.TextChannel):
+                channel = self._text_channel(channel_id)
+                if channel is None:
                     continue
                 if not await self._ensure_notice_visible(channel, state):
                     view = WipeConfirmationView(self)
@@ -2637,14 +2621,10 @@ class Countegrity(commands.Cog):
                     return
             finally:
                 self._repairing.discard(channel.id)
-            state["current"] = known_good
-            state["last_author"] = anchor_author
-            state["last_message_id"] = anchor_id
-            state["ledger"] = {
-                str(n): mid for n, mid in self._entries_of(state).items() if n <= known_good
-            }
             state["notice"] = None
-            state.pop("_mask", None)  # the stale mask no longer matches: re-derive
+            self._roll_back_state(
+                state, known_good, last_author=anchor_author, last_message_id=anchor_id
+            )
             await self._save_state(channel, state)
             self._notice_views.pop(interaction.message.id, None)
         await interaction.followup.send(
@@ -2723,8 +2703,8 @@ class Countegrity(commands.Cog):
         if stale:
             # The live notice (if any) just got swept: drop its bookkeeping
             # so the record and the timer cannot resurrect it.
-            entry = self._live_notices.get(channel.id)
-            if entry is not None and entry[0].id in stale:
+            standing = self._live_notice(channel)
+            if standing is not None and standing.id in stale:
                 self._live_notices.pop(channel.id, None)
                 self._cancel_notice_cleanup(channel.id)
         return stale
@@ -2975,7 +2955,7 @@ class Countegrity(commands.Cog):
         ledger = scan.ledger
         state = self._state_from_ledger(self._new_state(), ledger, last_message_id=tip)
         if self._store_mode():
-            state["ledger"] = {str(n): mid for n, mid in state["ledger"].items()}
+            state["ledger"] = self._string_keys(ledger.entries)
         if scan.auto_threshold:
             state["allow_same_before"] = ledger.current
         # The scan read the whole log, so every section covering it is freshly
@@ -3168,16 +3148,7 @@ class Countegrity(commands.Cog):
                 if last_author
                 else "Last counted by: nobody yet"
             )
-            allow_same = int(state.get("allow_same_before", 0))
-            if allow_same:
-                lines.append(
-                    f"Same-author counting: allowed up to count {_format_number(allow_same)} "
-                    f"(author lock from {_format_number(allow_same + 1)})"
-                )
-            else:
-                lines.append(
-                    "Same-author counting: blocked (counts must alternate between people)"
-                )
+            lines.append(self._same_author_status_text(int(state.get("allow_same_before", 0))))
             notice = state.get("notice")
             if notice:
                 missing = _format_number(notice["missing_number"])

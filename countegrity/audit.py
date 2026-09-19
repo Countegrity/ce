@@ -42,12 +42,10 @@ from .ledger import (
     Ledger,
     Record,
     Verdict,
-    mask_bits,
-    mask_of_entries,
-    mask_range,
+    detect_holes,
 )
 
-__all__ = ["next_section", "replay_section", "span_missing"]
+__all__ = ["next_section", "replay_section", "span_missing", "walk_top"]
 
 
 @dataclass(frozen=True)
@@ -58,6 +56,18 @@ class SectionStep:
     end: int  # last number of the section (inclusive)
     next_top: int  # the walk position after this section (0 = rotation done)
     completes_rotation: bool  # this section covers number 1: the rotation ends
+
+
+def walk_top(next_top: Optional[int], current: int) -> int:
+    """The number the sweep is parked on for a channel at *current*.
+
+    *next_top* while it is a live walk position (within ``1..current``), else
+    *current*: a fresh channel starts at its tip, and a wiped (shrunken)
+    ledger clamps the walk back to the tip it now has.
+    """
+    if next_top is not None and 0 < next_top <= current:
+        return next_top
+    return current
 
 
 def next_section(
@@ -78,7 +88,7 @@ def next_section(
     if current < 1:
         return None
     size = max(1, section_size)
-    top = current if next_top is None or not (0 < next_top <= current) else next_top
+    top = walk_top(next_top, current)
     start = ((top - 1) // size) * size + 1
     return SectionStep(start=start, end=top, next_top=start - 1, completes_rotation=start == 1)
 
@@ -149,13 +159,9 @@ def span_missing(
 
     A count whose message is gone (deleted) or no longer reads as its number
     (edited) never makes it into the derived entries, so ``persisted -
-    derived`` restricted to the section is exactly the set of breaches there.
-    Sorted ascending; the first entry drives the repair notice, mirroring
-    :func:`countegrity.ledger.detect_holes` for whole logs. Computed on
-    integer bitsets (see :mod:`countegrity.ledger`) so a section comparison
-    never builds temporary sets.
+    derived`` restricted to the section is exactly the set of breaches there;
+    the first entry drives the repair notice. The comparison is
+    :func:`countegrity.ledger.detect_holes` scoped to the section, so a
+    section never builds temporary sets either.
     """
-    persisted = mask_of_entries(persisted_entries)
-    derived = mask_of_entries(derived_entries)
-    span = mask_range(max(1, start), end)
-    return mask_bits(persisted & ~derived & span)
+    return detect_holes(persisted_entries, derived_entries, start=start, end=end)

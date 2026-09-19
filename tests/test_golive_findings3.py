@@ -47,19 +47,16 @@ through the listener, so the assertions are about the state the handlers leave
 behind, not about any lock.
 """
 
-import asyncio
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
-
 from countegrity.countegrity import Countegrity, Tuning
 from countegrity.store import _HEADER_BYTES, _RECORD
-from tests.test_countegrity import (
-    _ctx_for,
-    _interaction_for,
-    _real_history_channel,
+from tests.helpers import (
+    ctx_for,
+    interaction_for,
+    real_history_channel,
+    cancelled_fold,
     cog_with,
     enable_channel,
     fetch_map,
@@ -69,6 +66,8 @@ from tests.test_countegrity import (
     rec,
     seed,
     standup_notice,
+    store_cog,
+    wire_events,
 )
 
 _MID = 1_000_000_000_000  # message id of count n in the round's clean logs
@@ -83,22 +82,6 @@ def _numbers_in_file(tmp_path, channel_id):
     return [number for number, _mid in _RECORD.iter_unpack(raw[_HEADER_BYTES:])]
 
 
-@asynccontextmanager
-async def store_cog(config, tmp_path):
-    """A cog whose ledger store lives under *tmp_path* (so the file is readable)."""
-    cog = Countegrity(make_bot(), config=config, store_dir=tmp_path)
-    try:
-        yield cog
-    finally:
-        await cog.cog_unload()
-
-
-async def _raw_config(cog, channel):
-    """The channel state exactly as Red's Config stores it (scalars only)."""
-    channels = await cog.config.guild(channel.guild).channels()
-    return channels.get(str(channel.id))
-
-
 async def _lag_then_absorb(cog, channel, upto, extra):
     """Leave the cache *extra* counts ahead of the scalars, then fold them in.
 
@@ -108,44 +91,14 @@ async def _lag_then_absorb(cog, channel, upto, extra):
     store-cache absorb jumps the checkpoint to the cache tip and saves it.
     """
     log = [rec(_MID + n, str(n), 100 + (n % 2)) for n in range(1, upto + len(extra) + 1)]
-    _real_history_channel(channel, log)
+    real_history_channel(channel, log)
     channel.fetch_message = AsyncMock(return_value=None)
-    snapshot = await cog._get_state_fast(channel)
-    real_save = cog._save_state_if_unchanged
-    cancelled = []
-
-    async def cancelling_save(channel_, snapshot_, new_state_):
-        if not cancelled:
-            cancelled.append(True)
-            # a real await point: the cancel lands here, so the fold's ingested
-            # rows sit in the cache but never reach the file or Config
-            asyncio.current_task().cancel()
-            await asyncio.sleep(0)
-        return await real_save(channel_, snapshot_, new_state_)
-
-    cog._save_state_if_unchanged = cancelling_save
-    try:
-        await cog._fold_tail(channel, snapshot, page_cap=5)
-    except asyncio.CancelledError:
-        pass  # the fold cancelled itself, as a superseded catch-up does
-    finally:
-        cog._save_state_if_unchanged = real_save
-    assert cancelled, "harness: the fold never reached its save"
+    await cancelled_fold(cog, channel)
     fetch_map(
         channel,
         {_MID + n: make_message(channel, str(n), 100 + (n % 2), _MID + n) for n in extra},
     )
     await cog._catch_up(channel)
-
-
-@pytest.fixture
-async def cc(config_fr):
-    """A store-mode cog with counting enabled in a fresh channel (store mode via
-    the auto-detected Red data dir, as the rest of the suite)."""
-    channel, _guild = make_channel()
-    async with cog_with(config_fr) as cog:
-        assert cog._store_mode()
-        yield cog, channel
 
 
 # --------------------------------------------------------------------------- #
@@ -231,16 +184,15 @@ async def test_restart_after_a_lagging_absorb_keeps_the_ledger(config_fr, tmp_pa
 # --------------------------------------------------------------------------- #
 
 
-async def test_live_notice_with_a_gone_anchor_is_repairable(cc):
+async def test_live_notice_with_a_gone_anchor_is_repairable(store_cc):
     """A repair notice is the freeze's only exit, so it may not advertise a
     "last intact count" whose message is gone: ``_confirm_wipe`` refuses that
     notice, and the pending notice makes the sweep return early, so nothing
     re-derives the log to raise a notice with a proven anchor. Here count 17
     was deleted while the bot was down (no event: the ledger keeps its row) and
     count 18's deletion then arrives live, so the notice names a gone anchor."""
-    cog, channel = cc
-    cog.bot.get_channel = MagicMock(return_value=channel)
-    cog.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
+    cog, channel = store_cc
+    wire_events(cog, channel)
     cog.tuning = replace(cog.tuning, repair_notice_debounce_seconds=0.0)
     standup_notice(channel, message_id=900)
     cog._notice_is_most_recent = AsyncMock(return_value=True)
@@ -269,7 +221,7 @@ async def test_live_notice_with_a_gone_anchor_is_repairable(cc):
     state = await cog._get_state(channel)
     assert state["notice"] is not None, "harness: no repair notice was raised"
 
-    interaction = _interaction_for(channel)
+    interaction = interaction_for(channel)
     interaction.message = MagicMock(id=900)
     await cog._confirm_wipe(interaction)
     for _ in range(3):  # the sweep must be able to replace a dead-end notice
@@ -311,10 +263,10 @@ async def test_sweep_verifies_a_span_filling_more_than_the_read_cap(config_fr):
     log = [rec(1000 + 2 * n, str(n), 100 + (n % 2)) for n in range(1, 301)]
     log.append(rec(1301, "150 counted!", 999, is_bot=True))
     log.sort(key=lambda record: record.message_id)
-    _real_history_channel(channel, log)
+    real_history_channel(channel, log)
     channel.fetch_message = AsyncMock(return_value=None)
     async with cog_with(config_fr, tuning=tuning) as cog:
-        await cog.count_setchannel.callback(cog, await _ctx_for(channel))
+        await cog.count_setchannel.callback(cog, await ctx_for(channel))
         assert (await cog._get_state(channel))["current"] == 300
         # a reconnect: the enable scan's freshness stamps no longer count
         await cog.on_gateway_disconnect()

@@ -31,10 +31,12 @@ never iterates the ledger.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import struct
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Optional
 
@@ -88,27 +90,28 @@ class LedgerStore:
     def size(self) -> int:
         return len(self.entries)
 
-    async def ensure_loaded(self) -> None:
-        """Read the file into the cache once (idempotent; a missing file is empty)."""
+    @contextlib.asynccontextmanager
+    async def _ready(self) -> AsyncIterator[None]:
+        """Hold the store's lock with the file open and the cache loaded."""
         async with self._lock:
             self._open()
             if not self._loaded:
                 self._load()
+            yield
+
+    async def ensure_loaded(self) -> None:
+        """Read the file into the cache once (idempotent; a missing file is empty)."""
+        async with self._ready():
+            pass
 
     async def append(self, number: int, mid: int) -> None:
         """Record one accepted count (hot path: a single 16-byte write)."""
-        async with self._lock:
-            self._open()
-            if not self._loaded:
-                self._load()
+        async with self._ready():
             self._append_record(number, mid)
 
     async def trim_after(self, number: int) -> None:
         """Drop everything above *number* (wipe / tip-rollback: a suffix trim)."""
-        async with self._lock:
-            self._open()
-            if not self._loaded:
-                self._load()
+        async with self._ready():
             if self.max_number <= number:
                 return
             if self._dense and self._file_shape_matches():
@@ -122,10 +125,7 @@ class LedgerStore:
 
     async def replace_all(self, entries: dict[int, int]) -> None:
         """Wholesale replace (enable, seed, migration); rewrites the file."""
-        async with self._lock:
-            self._open()
-            if not self._loaded:
-                self._load()
+        async with self._ready():
             self._apply_replace(entries)
 
     async def sync(
@@ -157,10 +157,7 @@ class LedgerStore:
         comparison meaningless, so the delta is repacked into the file
         instead of being declared already durable.
         """
-        async with self._lock:
-            self._open()
-            if not self._loaded:
-                self._load()
+        async with self._ready():
             if not entries and not self.entries:
                 return
             if not self.entries:
@@ -218,7 +215,7 @@ class LedgerStore:
         without its save winning, and the cache must not strand ahead of the
         durable state.
         """
-        async with self._lock:
+        async with self._ready():
             if self._fd is not None:
                 self._load()
 
@@ -247,10 +244,7 @@ class LedgerStore:
         """
         if len(self.entries) <= self.max_number:
             return
-        self.mask = mask_of_entries(self.entries)
-        self.max_number = max(self.entries) if self.entries else 0
-        self._fingerprint = LedgerStore._fingerprint_of(self.entries)
-        self._dense = self.max_number == len(self.entries)
+        self._adopt(self.entries)
         self._file_lags = True
 
     async def close(self) -> None:
@@ -267,12 +261,8 @@ class LedgerStore:
         await self.close()
         with _suppress_oserror():
             self.path.unlink()
-        self.entries = {}
-        self.mask = 0
-        self.max_number = 0
-        self._fingerprint = 0
+        self._adopt({})
         self._loaded = False
-        self._dense = True
         self._file_lags = False
 
     # ------------------------------------------------------------------ #
@@ -291,6 +281,18 @@ class LedgerStore:
         if os.fstat(self._fd).st_size == 0:
             os.pwrite(self._fd, _MAGIC, 0)
 
+    def _adopt(self, entries: dict[int, int]) -> None:
+        """Point the cache at *entries* and re-derive its scalar fields.
+
+        ``_dense`` means the rows are exactly ``1..max_number``, which holds
+        trivially for an empty cache.
+        """
+        self.entries = entries
+        self.mask = mask_of_entries(entries)
+        self.max_number = max(entries) if entries else 0
+        self._fingerprint = LedgerStore._fingerprint_of(entries)
+        self._dense = self.max_number == len(entries)
+
     def _load(self) -> None:
         raw = self._read_all()
         payload = raw[_HEADER_BYTES:]
@@ -300,19 +302,7 @@ class LedgerStore:
             log.warning("dropped %d-byte torn tail record in %s", extra, self.path)
             payload = payload[: count * _RECORD.size]
             os.ftruncate(self._fd, _HEADER_BYTES + count * _RECORD.size)
-        entries: dict[int, int] = {}
-        prev = 0
-        dense = True
-        for number, mid in _RECORD.iter_unpack(payload):
-            if number != prev + 1:
-                dense = False
-            entries[number] = mid
-            prev = number
-        self.entries = entries
-        self.mask = mask_of_entries(entries)
-        self.max_number = max(entries) if entries else 0
-        self._fingerprint = LedgerStore._fingerprint_of(entries)
-        self._dense = not entries or (dense and self.max_number == len(entries))
+        self._adopt({number: mid for number, mid in _RECORD.iter_unpack(payload)})
         self._file_lags = False  # the cache is the file: loaded from it
         self._loaded = True
 
@@ -339,11 +329,8 @@ class LedgerStore:
             # record, and an append to a lagging file would not sit at the
             # number's slot. Repack the cache instead.
             self.entries[number] = mid
-            self.mask |= 1 << number
-            self.max_number = max(self.max_number, number)
             self._rewrite(self.entries)
-            self._dense = self.max_number == len(self.entries)
-            self._fingerprint = LedgerStore._fingerprint_of(self.entries)
+            self._adopt(self.entries)
             return
         self._append_new_record(number, mid)
 
@@ -403,11 +390,7 @@ class LedgerStore:
 
     def _apply_replace(self, entries: dict[int, int]) -> None:
         self._rewrite(entries)
-        self.entries = dict(entries)
-        self.mask = mask_of_entries(self.entries)
-        self.max_number = max(self.entries) if self.entries else 0
-        self._fingerprint = LedgerStore._fingerprint_of(self.entries)
-        self._dense = bool(self.entries) and self.max_number == len(self.entries)
+        self._adopt(dict(entries))
 
     def _rewrite(self, entries: dict[int, int]) -> None:
         records = sorted(entries.items())

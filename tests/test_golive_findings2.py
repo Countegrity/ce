@@ -48,48 +48,35 @@ through the listener, so the assertions are about the state the handlers leave
 behind, not about any lock.
 """
 
-from unittest.mock import AsyncMock, MagicMock
-
-import discord
-import pytest
-
 from countegrity.countegrity import Tuning
-from tests.test_countegrity import (
-    _ctx_for,
-    _interaction_for,
-    _real_history_channel,
+from tests.helpers import (
+    interaction_for,
+    real_history_channel,
+    bulk_payload,
+    clean_log,
     cog_with,
+    enable_over_log,
     fetch_map,
     make_channel,
     make_message,
+    payload,
     rec,
     seed,
     standup_notice,
+    wire_events,
 )
 
 _MID = 1_000_000  # message id of count n is _MID + n
 
 
-def _clean_log(upto, *, base=_MID):
-    """A clean alternating log of counts 1..*upto* (message id == base + n)."""
-    return [rec(base + n, str(n), 100 + (n % 2)) for n in range(1, upto + 1)]
-
-
 def _messages(channel, upto, *, base=_MID):
-    """The message mocks matching :func:`_clean_log` (for ``fetch_message``)."""
+    """The message mocks matching :func:`clean_log` (for ``fetch_message``)."""
     return [make_message(channel, str(n), 100 + (n % 2), base + n) for n in range(1, upto + 1)]
-
-
-async def _enable(cog, channel, log):
-    """Enable *channel* over *log*, exactly as ``[p]count setchannel`` does."""
-    _real_history_channel(channel, log)
-    channel.fetch_message = AsyncMock(return_value=None)
-    await cog.count_setchannel.callback(cog, await _ctx_for(channel))
 
 
 def _rehome(channel, log):
     """Point the channel's history at *log* (a tamper the bot saw no event for)."""
-    _real_history_channel(channel, log)
+    real_history_channel(channel, log)
 
 
 async def _offline_tamper(cog):
@@ -103,12 +90,6 @@ async def _offline_tamper(cog):
     await cog.on_gateway_connect()
 
 
-def _wire_events(cog, channel):
-    """Let the raw event handlers resolve *channel* from the bot."""
-    cog.bot.get_channel = MagicMock(return_value=channel)
-    cog.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
-
-
 def _wire_author_lock_channel(channel, authors):
     """Wire *channel* to the counts in *authors* (message id == 10 * count).
 
@@ -118,34 +99,9 @@ def _wire_author_lock_channel(channel, authors):
     """
     records = [rec(10 * n, str(n), author) for n, author in authors.items()]
     messages = [make_message(channel, str(n), author, 10 * n) for n, author in authors.items()]
-    _real_history_channel(channel, records)
+    real_history_channel(channel, records)
     fetch_map(channel, {m.id: m for m in messages})
     return messages
-
-
-def _delete_payload(channel_id, message_id):
-    """A raw single-message delete payload."""
-    payload = MagicMock()
-    payload.channel_id = channel_id
-    payload.message_id = message_id
-    return payload
-
-
-def _bulk_payload(channel_id, message_ids):
-    """The real bulk-delete event discord.py dispatches (``on_raw_bulk_message_delete``)."""
-    return discord.RawBulkMessageDeleteEvent(
-        {"channel_id": str(channel_id), "ids": [str(i) for i in message_ids]}
-    )
-
-
-@pytest.fixture
-async def cc(config_fr):
-    """A store-mode cog with counting enabled in a fresh channel (store mode via
-    the auto-detected Red data dir, as the rest of the suite)."""
-    channel, _guild = make_channel()
-    async with cog_with(config_fr) as cog:
-        assert cog._store_mode()
-        yield cog, channel
 
 
 # --------------------------------------------------------------------------- #
@@ -163,9 +119,9 @@ async def test_a_purge_across_a_section_boundary_leaves_a_repairable_freeze(conf
     """
     tuning = Tuning(audit_section_size=3)  # count 10's section is [10..10], anchor 9
     channel, _guild = make_channel()
-    log = _clean_log(10)
+    log = clean_log(10, base=_MID)
     async with cog_with(config_fr, tuning=tuning) as cog:
-        await _enable(cog, channel, log)
+        await enable_over_log(cog, channel, log)
         standup_notice(channel, message_id=900)
         # the purge: counts 8, 9 and 10 are gone and no event ever arrived
         _rehome(channel, log[:7])
@@ -180,7 +136,7 @@ async def test_a_purge_across_a_section_boundary_leaves_a_repairable_freeze(conf
             # 8, 9 and 10 all went, so nothing is missing above count 7
             assert int(state["current"]) < 10
             return
-        interaction = _interaction_for(channel)
+        interaction = interaction_for(channel)
         await cog._confirm_wipe(interaction)
         state = await cog._get_state(channel)
         refusals = [call.args[0] for call in interaction.followup.send.await_args_list]
@@ -208,9 +164,9 @@ async def test_lost_store_recovery_is_not_fooled_by_a_stray_number(config_fr):
     would delete every real count above the checkpoint.
     """
     channel, _guild = make_channel()
-    log = _clean_log(10)
+    log = clean_log(10, base=_MID)
     async with cog_with(config_fr) as cog:
-        await _enable(cog, channel, log)
+        await enable_over_log(cog, channel, log)
         # the documented failure mode: Config keeps the scalars, the rows are
         # lost (test_store_cog's corrupt-file boot leaves the same state)
         await cog._drop_store(channel.id)
@@ -243,7 +199,7 @@ async def test_lost_store_recovery_is_not_fooled_by_a_stray_number(config_fr):
 # --------------------------------------------------------------------------- #
 
 
-async def test_bulk_delete_of_the_tip_is_handled_on_arrival(cc):
+async def test_bulk_delete_of_the_tip_is_handled_on_arrival(store_cc):
     """discord.py reports a multi-select delete -- and any purge by another bot
     or by ``[p]cleanup`` -- only as ``on_raw_bulk_message_delete``; it
     dispatches ``raw_message_delete`` per message only for single deletions.
@@ -254,10 +210,10 @@ async def test_bulk_delete_of_the_tip_is_handled_on_arrival(cc):
     resolve exactly like a single deleted tip: the ids handled newest-first (or
     as one set), since counts 18-20 leave no hole below them.
     """
-    cog, channel = cc
-    log = _clean_log(20)
-    await _enable(cog, channel, log)
-    _wire_events(cog, channel)
+    cog, channel = store_cc
+    log = clean_log(20, base=_MID)
+    await enable_over_log(cog, channel, log)
+    wire_events(cog, channel)
 
     listener = getattr(cog, "on_raw_bulk_message_delete", None)
     assert listener is not None, (
@@ -268,7 +224,7 @@ async def test_bulk_delete_of_the_tip_is_handled_on_arrival(cc):
     # counts 18, 19 and 20 are purged: the users see 17 as the last count
     _rehome(channel, log[:17])
     fetch_map(channel, {m.id: m for m in _messages(channel, 17)})
-    await listener(_bulk_payload(channel.id, [_MID + 18, _MID + 19, _MID + 20]))
+    await listener(bulk_payload(channel.id, [_MID + 18, _MID + 19, _MID + 20]))
 
     state = await cog._get_state(channel)
     assert state["notice"] is None, (
@@ -287,18 +243,18 @@ async def test_bulk_delete_of_the_tip_is_handled_on_arrival(cc):
     ), "the real next count (18) was deleted: the checkpoint was still claiming it"
 
 
-async def test_single_delete_of_the_tip_is_handled_on_arrival(cc):
+async def test_single_delete_of_the_tip_is_handled_on_arrival(store_cc):
     """Control for the test above, which passes today: the same deletion
     reported one message at a time is rolled back on arrival, and that asymmetry
     is what makes the bulk-delete gap an oversight rather than policy."""
-    cog, channel = cc
-    log = _clean_log(20)
-    await _enable(cog, channel, log)
-    _wire_events(cog, channel)
+    cog, channel = store_cc
+    log = clean_log(20, base=_MID)
+    await enable_over_log(cog, channel, log)
+    wire_events(cog, channel)
     _rehome(channel, log[:19])  # count 20's message is gone
     fetch_map(channel, {m.id: m for m in _messages(channel, 19)})
 
-    await cog.on_raw_message_delete(_delete_payload(channel.id, _MID + 20))
+    await cog.on_raw_message_delete(payload(channel.id, _MID + 20))
 
     state = await cog._get_state(channel)
     assert state["notice"] is None
@@ -311,7 +267,7 @@ async def test_single_delete_of_the_tip_is_handled_on_arrival(cc):
 # --------------------------------------------------------------------------- #
 
 
-async def test_intact_tip_count_is_not_reported_as_an_edit(cc):
+async def test_intact_tip_count_is_not_reported_as_an_edit(store_cc):
     """``_breach_source`` calls any message it can still fetch an "edit", so a
     recorded count the replay rejected for a *rule* reason is diagnosed as a
     content change -- and the tip branch then deletes the message. Here count 5
@@ -321,7 +277,7 @@ async def test_intact_tip_count_is_not_reported_as_an_edit(cc):
     disagreement is a rule-4 one. Deleting user data on that misdiagnosis and
     telling them it "no longer reads as 5" is wrong either way.
     """
-    cog, channel = cc
+    cog, channel = store_cc
     # count 5 repeats count 4's author: the content of every message is fine
     messages = _wire_author_lock_channel(channel, {1: 100, 2: 101, 3: 100, 4: 101, 5: 101})
     standup_notice(channel, message_id=900)
@@ -354,7 +310,7 @@ async def test_intact_tip_count_is_not_reported_as_an_edit(cc):
     )
 
 
-async def test_intact_mid_count_is_not_reported_as_an_edit(cc):
+async def test_intact_mid_count_is_not_reported_as_an_edit(store_cc):
     """The same misdiagnosis below the tip: count 6 reads exactly "6" (its
     author also counted 5), so the notice must not claim it no longer reads as
     6 -- the rendered text then instructs the author to "edit that message back
@@ -362,7 +318,7 @@ async def test_intact_mid_count_is_not_reported_as_an_edit(cc):
     breach below the tip should raise is deliberately not prescribed here; the
     misdiagnosis is.
     """
-    cog, channel = cc
+    cog, channel = store_cc
     # counts 1-5 are clean; count 6 repeats count 5's author
     messages = _wire_author_lock_channel(
         channel, {1: 100, 2: 101, 3: 100, 4: 101, 5: 100, 6: 100, 7: 101}
@@ -410,9 +366,9 @@ async def test_a_deleted_tip_in_a_deep_section_does_not_park_the_walk(config_fr)
     """
     tuning = Tuning(audit_section_size=3)  # count 10's section is [10..10], anchor 9
     channel, _guild = make_channel()
-    log = _clean_log(10)
+    log = clean_log(10, base=_MID)
     async with cog_with(config_fr, tuning=tuning) as cog:
-        await _enable(cog, channel, log)
+        await enable_over_log(cog, channel, log)
         standup_notice(channel, message_id=900)
         # count 10's message is gone and count 9 is the newest message left
         _rehome(channel, log[:9])

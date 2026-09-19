@@ -157,6 +157,11 @@ class Record:
     created_at: Optional[datetime] = None
     pinned: bool = False
 
+    @property
+    def is_countable(self) -> bool:
+        """True for a user message; bots and webhooks never count (rule 1)."""
+        return not self.is_bot and self.webhook_id is None
+
 
 @dataclass(frozen=True)
 class Verdict:
@@ -225,7 +230,7 @@ class Ledger:
         Does not handle deletions or re-orders: callers feed records in
         chronological order; ``rebuild`` does that from a whole log.
         """
-        if record.is_bot or record.webhook_id is not None:
+        if not record.is_countable:
             return Verdict(IGNORED)
 
         number = parse_count(record.content)
@@ -304,13 +309,22 @@ def rebuild(records: Sequence[Record], *, allow_same_before: Optional[int] = 0) 
 
 
 def detect_holes(
-    persisted_entries: Mapping[int, int], derived_entries: Mapping[int, int]
+    persisted_entries: Mapping[int, int],
+    derived_entries: Mapping[int, int],
+    start: int = 1,
+    end: Optional[int] = None,
 ) -> list[int]:
     """Numbers the checkpoint recorded but the log no longer proves.
 
-    A count whose message was deleted is missing from a fresh derivation, so
-    ``persisted - derived`` is exactly the set of deleted counts. Sorted
+    A count whose message was deleted (or edited until it no longer reads as
+    its number) is missing from a fresh derivation, so ``persisted - derived``
+    is exactly the set of breaches. Restricted to ``[start..end]`` when *end*
+    is given (one sweep section; see
+    :func:`countegrity.audit.span_missing`), unbounded otherwise. Sorted
     ascending; the first entry is the oldest breach. Runs on integer bitsets,
     so a whole-log comparison never materializes full Python sets.
     """
-    return mask_bits(mask_of_entries(persisted_entries) & ~mask_of_entries(derived_entries))
+    missing = mask_of_entries(persisted_entries) & ~mask_of_entries(derived_entries)
+    if end is not None:
+        missing &= mask_range(max(1, start), end)
+    return mask_bits(missing)

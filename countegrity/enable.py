@@ -128,7 +128,7 @@ class LogValidator:
         """Feed one record, in log order."""
         self.records += 1
         self.tip = record.message_id
-        if record.is_bot or record.webhook_id is not None:
+        if not record.is_countable:
             return  # never a count (rule 1): skip the derivations entirely
         if self.strict.ingest(record).is_violation:
             self._strict_clean = False

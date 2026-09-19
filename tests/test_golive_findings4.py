@@ -40,33 +40,21 @@ multi-thousand-message log; the numbers in each docstring are the production
 ones they stand in for.
 """
 
-from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
-
-from countegrity.countegrity import Countegrity, Tuning
-from tests.test_countegrity import (
-    _ctx_for,
-    _real_history_channel,
-    make_bot,
+from countegrity.countegrity import Tuning
+from tests.helpers import (
+    ctx_for,
+    real_history_channel,
+    fetch_from_log,
     make_channel,
-    make_message,
     rec,
     standup_notice,
+    store_cog,
 )
 
 _MID = 10_000  # message id base for the round's logs
 
 # production shape at 1/10 scale: a 300-count section read with a 300-record cap
 _SMALL = dict(audit_section_size=300, audit_read_pages=3)
-
-
-@asynccontextmanager
-async def store_cog(config, tmp_path, *, tuning=None):
-    cog = Countegrity(make_bot(), config=config, store_dir=tmp_path, tuning=tuning)
-    try:
-        yield cog
-    finally:
-        await cog.cog_unload()
 
 
 def _log(counts, *, confirmations=False):
@@ -85,23 +73,13 @@ def _log(counts, *, confirmations=False):
     return log
 
 
-def _fetch_from(channel, log):
-    by_id = {
-        r.message_id: make_message(
-            channel, r.content, r.author_id, r.message_id, bot=r.is_bot, webhook=r.webhook_id
-        )
-        for r in log
-    }
-    channel.fetch_message = AsyncMock(side_effect=lambda mid: by_id.get(mid))
-
-
 async def _enable(cog, channel, log):
-    await cog.count_setchannel.callback(cog, await _ctx_for(channel))
+    await cog.count_setchannel.callback(cog, await ctx_for(channel))
     state = await cog._get_state(channel)
-    counted = max(
-        (int(r.content) for r in log if r.content.isdigit() and not r.is_bot), default=0
-    )
-    assert state["current"] == counted, f"the enable did not read the log clean: {state['current']}"
+    counted = max((int(r.content) for r in log if r.content.isdigit() and not r.is_bot), default=0)
+    assert (
+        state["current"] == counted
+    ), f"the enable did not read the log clean: {state['current']}"
     return state
 
 
@@ -126,8 +104,8 @@ async def test_sweep_finishes_a_rotation_on_a_log_past_the_record_cap(config_fr,
     tuning = Tuning(**_SMALL)
     log = _log(300, confirmations=True)  # 600 records for a 300-count log
     channel, _guild = make_channel()
-    _real_history_channel(channel, log)
-    _fetch_from(channel, log)
+    real_history_channel(channel, log)
+    fetch_from_log(channel, log)
     async with store_cog(config_fr, tmp_path, tuning=tuning) as cog:
         await _enable(cog, channel, log)
         await cog.on_gateway_disconnect()  # a reconnect: the enable's stamps no longer count
@@ -172,14 +150,14 @@ async def test_parked_sweep_still_surfaces_a_count_deleted_while_down(config_fr,
     intact = _log(600, confirmations=True)  # 1200 records against a 300-record cap
     channel, _guild = make_channel()
     standup_notice(channel)  # the repair notice the sweep must raise resolves to this
-    _real_history_channel(channel, intact)
-    _fetch_from(channel, intact)
+    real_history_channel(channel, intact)
+    fetch_from_log(channel, intact)
     async with store_cog(config_fr, tmp_path, tuning=tuning) as cog:
         await _enable(cog, channel, intact)
         # an older count's message deleted while the bot was down: no event
         log = [r for r in intact if not (r.content == "250" and not r.is_bot)]
-        _real_history_channel(channel, log)
-        _fetch_from(channel, log)
+        real_history_channel(channel, log)
+        fetch_from_log(channel, log)
         await cog.on_gateway_disconnect()
         await cog.on_gateway_connect()
         for _ in range(3):

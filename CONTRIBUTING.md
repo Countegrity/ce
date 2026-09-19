@@ -29,12 +29,17 @@ Gotchas that cost real time on a fresh checkout:
 - `countegrity/countegrity.py` - marshals Discord I/O and Config against the
   ledger and the audit.
 - `tests/` - pytest suite: unit tests for the ledger and the audit, mocked-
-  Discord tests for the cog.
+  Discord tests for the cog. Shared support lives in `tests/helpers.py`
+  (builders, mocks, fold/enable harness) and `tests/conftest.py` (fixtures);
+  modules hold tests only.
 
 ## Testing conventions
 
 - Keep counting logic in `ledger.py` so it unit-tests cleanly without Discord.
-- Mock Discord objects with `mocker.MagicMock(spec=...)` and stub async
-  methods like `channel.history` with `AsyncMock`; keep command tests thin.
+- Put new shared builders and harness in `tests/helpers.py`, fixtures in
+  `tests/conftest.py`; a test module should not import another test module.
+- Mock Discord objects with `MagicMock(spec=...)` (see `tests/helpers.py`) and
+  stub async methods like `channel.history` with `AsyncMock`; keep command
+  tests thin.
 - A live-gateway smoke test is a manual step; Red's tooling does not spin up a
   real gateway for external cogs.

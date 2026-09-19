@@ -10,7 +10,6 @@ from countegrity.ledger import (
     SAME_AUTHOR,
     WRONG_NUMBER,
     Ledger,
-    Record,
     detect_holes,
     lowest_bit,
     mask_bits,
@@ -19,26 +18,7 @@ from countegrity.ledger import (
     parse_count,
     rebuild,
 )
-
-
-def rec(
-    message_id=1,
-    content="1",
-    author=100,
-    *,
-    bot=False,
-    webhook=None,
-    extra=False,
-):
-    return Record(
-        message_id=message_id,
-        content=content,
-        author_id=author,
-        is_bot=bot,
-        webhook_id=webhook,
-        has_extra_components=extra,
-    )
-
+from tests.helpers import rec
 
 # parse_count: strict single-token positive integer
 
@@ -196,18 +176,18 @@ def test_gap_jump_marks_missing_count():
 def test_extra_components_only_when_number_is_right():
     ledger = Ledger()
     ledger.ingest(rec(1, "1", 100))
-    verdict = ledger.ingest(rec(2, "2", 101, extra=True))
+    verdict = ledger.ingest(rec(2, "2", 101, has_extra_components=True))
     assert verdict.kind == EXTRA_COMPONENTS
     assert ledger.current == 1
     # wrong number wins over components
-    verdict = ledger.ingest(rec(3, "9", 101, extra=True))
+    verdict = ledger.ingest(rec(3, "9", 101, has_extra_components=True))
     assert verdict.kind == GAP_JUMP
 
 
 def test_bot_and_webhook_messages_ignored():
     ledger = Ledger()
-    assert ledger.ingest(rec(1, "1", 100, bot=True)).kind == IGNORED
-    assert ledger.ingest(rec(2, "2", 101, webhook=7)).kind == IGNORED
+    assert ledger.ingest(rec(1, "1", 100, is_bot=True)).kind == IGNORED
+    assert ledger.ingest(rec(2, "2", 101, webhook_id=7)).kind == IGNORED
     assert ledger.current == 0  # untouched
 
 
@@ -256,7 +236,7 @@ def test_verdict_is_violation_flag():
     assert ledger.ingest(rec(1, "1", 100)).is_violation is False
     assert ledger.ingest(rec(2, "lol", 101)).is_violation is True
     assert ledger.ingest(rec(3, "2", 100)).is_violation is True
-    assert ledger.ingest(rec(4, "2", 101, webhook=7)).is_violation is False
+    assert ledger.ingest(rec(4, "2", 101, webhook_id=7)).is_violation is False
 
 
 # the sequence must start at 1
@@ -311,7 +291,7 @@ def test_rebuild_is_idempotent():
 
 
 def test_rebuild_skips_bots_and_webhooks():
-    records = _healthy_records(5) + [rec(6, "6", 999, webhook=1), rec(7, "7", 998, bot=True)]
+    records = _healthy_records(5) + [rec(6, "6", 999, webhook_id=1), rec(7, "7", 998, is_bot=True)]
     result = rebuild(records)
     assert result.ledger.current == 5
     assert len(result.accepted) == 5

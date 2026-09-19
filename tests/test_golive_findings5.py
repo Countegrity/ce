@@ -48,14 +48,18 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 
-from tests.test_golive_findings import _MID_BASE, _clean_log, _enable, _lag_checkpoint
-from tests.test_countegrity import (
-    _ctx_for,
+from tests.helpers import (
+    ctx_for,
+    clean_log,
     cog_with,
+    enable_over_log,
     fetch_none,
+    lag_checkpoint,
     make_channel,
     make_message,
 )
+
+_MID_BASE = 1_000_000  # message id of count n is _MID_BASE + n
 
 
 def _dying_history(messages, *, prefix):
@@ -86,7 +90,7 @@ def _dying_history(messages, *, prefix):
 
 def _short_scan_channel(counts=10, *, prefix=6):
     """A channel whose real log is counts 1..*counts*, and a scan that dies."""
-    log = _clean_log(counts)
+    log = clean_log(counts, base=_MID_BASE)
     channel, _guild = make_channel()
     messages = [make_message(channel, r.content, r.author_id, r.message_id) for r in log]
     channel.history = MagicMock(side_effect=_dying_history(messages, prefix=prefix))
@@ -113,11 +117,11 @@ async def test_gone_cache_tip_is_not_advanced_over_by_the_live_path(config_fr):
     channel, _guild = make_channel()
     async with cog_with(config_fr) as cog:
         assert cog._store_mode()
-        await _enable(cog, channel, _clean_log(20))
+        await enable_over_log(cog, channel, clean_log(20, base=_MID_BASE))
         assert (await cog._get_state(channel))["current"] == 20
 
         # a cancelled fold leaves the cache at 22 while the checkpoint says 20
-        await _lag_checkpoint(cog, channel, _clean_log(20), 20, (21, 22))
+        await lag_checkpoint(cog, channel, clean_log(20, base=_MID_BASE), 20, (21, 22))
         # count 22's message is deleted while the bot is offline: no event, and
         # the fetch cannot prove it
         fetch_none(channel)
@@ -155,7 +159,7 @@ async def test_failed_partial_scan_does_not_enable_below_the_tip(config_fr):
     gives up), and the command reports success at the wrong count."""
     channel, _guild = _short_scan_channel()  # real log 1..10, scan dies at 6
     async with cog_with(config_fr) as cog:
-        ctx = await _ctx_for(channel)
+        ctx = await ctx_for(channel)
         await cog.count_setchannel.callback(cog, ctx)
 
         state = await cog._get_state(channel)
@@ -178,7 +182,7 @@ async def test_short_checkpoint_after_a_failed_scan_does_not_delete_real_counts(
     posted before it."""
     channel, _guild = _short_scan_channel()
     async with cog_with(config_fr) as cog:
-        await cog.count_setchannel.callback(cog, await _ctx_for(channel))
+        await cog.count_setchannel.callback(cog, await ctx_for(channel))
         state = await cog._get_state(channel)
         # the scan was cut short, so the enable either refused (no state) or
         # accepted below the true tip; either way it did not reach 10

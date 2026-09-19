@@ -27,18 +27,15 @@ independent of how the production constant is named. The cap stands in for the
 one-million-record read; the log stands in for a channel past it.
 """
 
-from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
-
-from countegrity.countegrity import Countegrity, Tuning
-from tests.test_countegrity import (
-    _real_history_channel,
-    make_bot,
+from countegrity.countegrity import Tuning
+from tests.helpers import (
+    real_history_channel,
+    clean_log,
+    fetch_from_log,
     make_channel,
-    make_message,
-    rec,
     seed_upto,
     standup_notice,
+    store_cog,
 )
 
 _MID = 1_000_000
@@ -47,27 +44,6 @@ _MID = 1_000_000
 # yields at most this prefix and reports truncation, exactly like the old
 # 10,000-page read did.
 _SIM_CAP = 100
-
-
-def _clean_log(upto, *, base=_MID):
-    """A clean alternating log of counts 1..*upto* (message id == base + n)."""
-    return [rec(base + n, str(n), 100 + (n % 2)) for n in range(1, upto + 1)]
-
-
-@asynccontextmanager
-async def store_cog(config, tmp_path, *, tuning=None):
-    cog = Countegrity(make_bot(), config=config, store_dir=tmp_path, tuning=tuning)
-    try:
-        yield cog
-    finally:
-        await cog.cog_unload()
-
-
-def _fetch_from(channel, log):
-    by_id = {
-        r.message_id: make_message(channel, r.content, r.author_id, r.message_id) for r in log
-    }
-    channel.fetch_message = AsyncMock(side_effect=lambda mid: by_id.get(mid))
 
 
 def _capped_read(cog, *, sim_cap=_SIM_CAP):
@@ -110,14 +86,14 @@ async def test_lost_store_recovery_adopts_a_log_longer_than_the_cap(config_fr, t
     recovery must stream the log in chunks until it is covered.
     """
     N = 150
-    log = _clean_log(N)
+    log = clean_log(N, base=_MID)
     channel, _guild = make_channel()
     standup_notice(channel)  # so a raised repair notice can be persisted
     async with store_cog(config_fr, tmp_path, tuning=Tuning(enable_chunk_pages=1)) as cog:
         await seed_upto(cog, channel, N, last_author=100, last_message_id=log[-1].message_id)
         await cog._drop_store(channel.id)
-        _real_history_channel(channel, log)
-        _fetch_from(channel, log)
+        real_history_channel(channel, log)
+        fetch_from_log(channel, log)
         assert cog._checkpoint_unproven(await cog._get_state(channel))
 
         reads = _capped_read(cog)  # every read is capped, as production's is
@@ -146,13 +122,13 @@ async def test_lost_store_recovery_reads_only_until_the_log_is_covered(config_fr
     cover is read in chunks, each starting where the last one ended, and the
     recovery never re-reads a range it has already re-derived."""
     N = 150
-    log = _clean_log(N)
+    log = clean_log(N, base=_MID)
     channel, _guild = make_channel()
     async with store_cog(config_fr, tmp_path, tuning=Tuning(enable_chunk_pages=1)) as cog:
         await seed_upto(cog, channel, N, last_author=100, last_message_id=log[-1].message_id)
         await cog._drop_store(channel.id)
-        _real_history_channel(channel, log)
-        _fetch_from(channel, log)
+        real_history_channel(channel, log)
+        fetch_from_log(channel, log)
 
         reads = _capped_read(cog)
         await cog._audit_channel(channel, drain_pages=0, read_pages=50)

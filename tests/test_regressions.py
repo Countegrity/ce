@@ -37,28 +37,28 @@ does) rather than through the listener, so the assertions are about the
 cache/checkpoint consistency the handlers rely on, not about any lock.
 """
 
-import asyncio
 from dataclasses import replace
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from countegrity.countegrity import Tuning
-from tests.test_countegrity import (
-    _ctx_for,
-    _real_history_channel,
+from tests.helpers import (
+    real_history_channel,
+    cancelled_fold,
+    clean_log,
     cog_with,
     enable_channel,
+    enable_over_log,
     fetch_map,
-    fetch_none,
     make_bot,
     make_channel,
     make_delete_notice,
-    make_edit_payload,
     make_message,
+    payload,
     rec,
     seed_upto,
     standup_notice,
+    wire_events,
 )
 
 
@@ -71,18 +71,6 @@ async def cc(config_fr):
         assert cog._store_mode()
         await enable_channel(cog, channel)
         yield cog, channel
-
-
-def _clean_log(upto, *, base=1_000_000):
-    """A clean alternating log of counts 1..*upto* (message id == base + n)."""
-    return [rec(base + n, str(n), 100 + (n % 2)) for n in range(1, upto + 1)]
-
-
-async def _enable(cog, channel, log):
-    """Enable *channel* over *log*, exactly as ``[p]count setchannel`` does."""
-    _real_history_channel(channel, log)
-    channel.fetch_message = AsyncMock(return_value=None)
-    await cog.count_setchannel.callback(cog, await _ctx_for(channel))
 
 
 # --------------------------------------------------------------------------- #
@@ -135,18 +123,18 @@ async def test_live_count_arriving_inside_a_fold_is_not_a_gap_jump(config_fr):
     be judged against the stale durable ``current``: whole-log folds and the
     live path share no lock, and the fold's cache is already ahead of the
     checkpoint, so the legitimate next count looks like a jump."""
-    log = _clean_log(20)
+    log = clean_log(20, base=1_000_000)
     channel, _guild = make_channel()
-    _real_history_channel(channel, log)
+    real_history_channel(channel, log)
     async with cog_with(config_fr) as cog:
         assert cog._store_mode()
-        await _enable(cog, channel, log)
+        await enable_over_log(cog, channel, log)
         assert (await cog._get_state(channel))["current"] == 20
 
         # counts posted while the bot was down (21-23): in the log, not yet in
         # the checkpoint
         log += [rec(1_000_000 + n, str(n), 100 + (n % 2)) for n in (21, 22, 23)]
-        _real_history_channel(channel, log)
+        real_history_channel(channel, log)
         # ... and really in the channel, so the cache's tip proves itself to
         # the live path by resolving its message
         fetch_map(
@@ -190,15 +178,15 @@ async def test_cancelled_fold_does_not_delete_the_next_count(config_fr):
     cache ahead of the durable checkpoint. The cache is the live path's entry
     source, so every count above the checkpoint is then rejected -- while the
     count the channel is actually waiting for is the cache tip plus one."""
-    log = _clean_log(20)
+    log = clean_log(20, base=1_000_000)
     channel, _guild = make_channel()
-    _real_history_channel(channel, log)
+    real_history_channel(channel, log)
     async with cog_with(config_fr) as cog:
         assert cog._store_mode()
-        await _enable(cog, channel, log)
+        await enable_over_log(cog, channel, log)
 
         log += [rec(1_000_000 + n, str(n), 100 + (n % 2)) for n in (21, 22)]
-        _real_history_channel(channel, log)
+        real_history_channel(channel, log)
         # the counts 21-22 really are in the channel: their messages resolve,
         # so the live path can prove the cache's tip (and recover its author)
         fetch_map(
@@ -208,29 +196,7 @@ async def test_cancelled_fold_does_not_delete_the_next_count(config_fr):
                 for r in log
             },
         )
-        snapshot = await cog._get_state_fast(channel)
-
-        real_save = cog._save_state_if_unchanged
-        cancelled = []
-
-        async def cancelling_save(channel_, snapshot_, new_state_):
-            if not cancelled:
-                cancelled.append(True)
-                # a real await point: the cancel lands here, so the fold's
-                # ingested rows sit in the cache but never reach Config
-                asyncio.current_task().cancel()
-                await asyncio.sleep(0)
-            return await real_save(channel_, snapshot_, new_state_)
-
-        cog._save_state_if_unchanged = cancelling_save
-        try:
-            await cog._fold_tail(channel, snapshot, page_cap=5)
-        except asyncio.CancelledError:
-            pass  # the fold cancelled itself, as a superseded catch-up does
-        finally:
-            cog._save_state_if_unchanged = real_save
-        assert cancelled, "harness: the fold never reached its save"
-
+        await cancelled_fold(cog, channel)
         # the channel's visible tip is 22, so the next count a user posts is 23
         live = make_message(channel, "23", 100 + (23 % 2), 1_000_000 + 23)
         await cog._handle_message(live)
@@ -254,7 +220,7 @@ async def test_enable_over_a_long_log_does_not_delete_tail_messages(config_fr):
     validated at most a capped page and folded the rest read-only,
     so a rule-breaking message above the cap was enabled over silently (the
     tail's violations were left to the sweep's deletion gate)."""
-    log = _clean_log(100)
+    log = clean_log(100, base=1_000_000)
     # beyond the old one-page scan cap: a duplicate and chatter (the tail the
     # old enable never validated) plus a later count
     log.append(rec(1_000_101, "50", 100))
@@ -264,7 +230,7 @@ async def test_enable_over_a_long_log_does_not_delete_tail_messages(config_fr):
 
     tuning = Tuning(enable_chunk_pages=1)
     async with cog_with(config_fr, tuning=tuning) as cog:
-        await _enable(cog, channel, log)
+        await enable_over_log(cog, channel, log)
 
         state = await cog._get_state(channel)
         assert state is None, (
@@ -320,8 +286,7 @@ async def test_deleting_the_pending_notice_reposts_it(cc):
     """
     cog, channel = cc
     cog.tuning = replace(cog.tuning, repair_notice_debounce_seconds=0.0)
-    cog.bot.get_channel = MagicMock(return_value=channel)
-    cog.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
+    wire_events(cog, channel)
     notice = standup_notice(channel)
     await seed_upto(cog, channel, 5, last_message_id=5)
     state = await cog._get_state(channel)
@@ -330,7 +295,7 @@ async def test_deleting_the_pending_notice_reposts_it(cc):
     # the notice (900) is gone; the anchor it names is still there
     fetch_map(channel, {notice.id: notice, 2: make_message(channel, "2", 100, 2)})
 
-    await cog.on_raw_message_delete(make_edit_payload(channel.id, 900))
+    await cog.on_raw_message_delete(payload(channel.id, 900))
     # a queued re-post would come from a debounced task; a direct one has
     # already happened by now
     queued = cog._repair_notices.get(channel.id)

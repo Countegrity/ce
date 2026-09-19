@@ -6,46 +6,31 @@ which the plain suite only reaches through ``_get_state``.
 """
 
 import os
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
 import countegrity.countegrity as cog_module
 from countegrity.countegrity import Countegrity, Tuning
 from countegrity.store import _RECORD, LedgerStore
-from tests.test_countegrity import (
-    _real_history_channel,
-    _scan_channel,
+from tests.helpers import (
+    real_history_channel,
+    scan_channel,
     enable_channel,
     fetch_map,
     make_bot,
     make_channel,
     make_message,
+    raw_config,
     rec,
     seed,
     seed_upto,
     standup_notice,
+    store_cog,
 )
 
 
 def _store_path_for(tmp_path, channel_id):
     return tmp_path / f"ledger-{channel_id}.cg"
-
-
-async def _raw_config(cog, channel):
-    """The channel state exactly as Red's Config stores it (scalars only in
-    store mode — no synthetic ledger view)."""
-    channels = await cog.config.guild(channel.guild).channels()
-    return channels.get(str(channel.id))
-
-
-@asynccontextmanager
-async def store_cog(config, tmp_path):
-    cog = Countegrity(make_bot(), config=config, store_dir=tmp_path)
-    try:
-        yield cog
-    finally:
-        await cog.cog_unload()
 
 
 async def test_live_accept_keeps_config_small(config_fr, tmp_path):
@@ -57,7 +42,7 @@ async def test_live_accept_keeps_config_small(config_fr, tmp_path):
         await cog._handle_message(make_message(channel, "1", 100, 1))
         await cog._handle_message(make_message(channel, "2", 101, 2))
 
-        raw = await _raw_config(cog, channel)
+        raw = await raw_config(cog, channel)
         assert "ledger" not in raw
         assert raw["current"] == 2
 
@@ -108,7 +93,7 @@ async def test_restart_reloads_ledger_from_the_store(config_fr, tmp_path):
         state = await cog2._get_state(channel)
         assert state["current"] == 2
         assert state["ledger"] == {"1": 1, "2": 2}
-        raw = await _raw_config(cog2, channel)
+        raw = await raw_config(cog2, channel)
         assert "ledger" not in raw
     finally:
         await cog2.cog_unload()
@@ -139,14 +124,14 @@ async def test_legacy_config_ledger_migrates_on_first_touch(config_fr, tmp_path)
         assert store.entries == {1: 10, 2: 20}
         # the migration writes the stripped scalars back immediately: Config
         # no longer carries the ledger even though no traffic has happened
-        raw = await _raw_config(cog, channel)
+        raw = await raw_config(cog, channel)
         assert "ledger" not in raw
         assert raw["current"] == 2
         assert raw["last_author"] == 101
 
         # a live count continues from the migrated ledger; Config stays small
         await cog._handle_message(make_message(channel, "3", 100, 3))
-        raw = await _raw_config(cog, channel)
+        raw = await raw_config(cog, channel)
         assert "ledger" not in raw
         assert store.entries == {1: 10, 2: 20, 3: 3}
 
@@ -172,7 +157,7 @@ async def test_legacy_config_ledger_migrates_via_fast_path(config_fr, tmp_path):
         assert fast["ledger"] == {1: 10, 2: 20}
         assert cog._store_for(channel).entries == {1: 10, 2: 20}
         # still no traffic, yet Config already dropped the field
-        raw = await _raw_config(cog, channel)
+        raw = await raw_config(cog, channel)
         assert "ledger" not in raw
         assert raw["current"] == 2
 
@@ -258,7 +243,7 @@ async def test_config_fallback_without_a_red_data_dir(config_fr, tmp_path, monke
         channel, _guild = make_channel()
         await enable_channel(cog, channel)
         await cog._handle_message(make_message(channel, "1", 100, 1))
-        raw = await _raw_config(cog, channel)
+        raw = await raw_config(cog, channel)
         assert "ledger" in raw
         assert raw["ledger"] == {"1": 1}
         assert cog._stores == {}
@@ -269,7 +254,6 @@ async def test_config_fallback_without_a_red_data_dir(config_fr, tmp_path, monke
 async def test_sweep_verify_does_not_rewrite_a_consistent_store(config_fr, tmp_path):
     """An audit section that re-derives identical entries leaves the store file
     untouched (the delta is empty); only the sweep scalars reach Config."""
-    from tests.test_countegrity import _scan_channel, rec
 
     channel, _guild = make_channel()
     async with store_cog(config_fr, tmp_path) as cog:
@@ -281,7 +265,7 @@ async def test_sweep_verify_does_not_rewrite_a_consistent_store(config_fr, tmp_p
         size_before = path.stat().st_size
 
         records = [rec(1, "1", 101), rec(2, "2", 102), rec(3, "3", 103), rec(4, "4", 100)]
-        _scan_channel(channel, records)
+        scan_channel(channel, records)
         await cog._audit_section(channel, await cog._get_state_fast(channel), read_pages=30)
 
         assert path.stat().st_size == size_before  # consistent: no store write
@@ -305,7 +289,7 @@ async def test_sweep_repairs_a_message_id_the_log_no_longer_proves(config_fr, tm
             last_author=100,
             ledger={1: 10, 2: 20, 3: 30},
         )
-        _real_history_channel(channel, [rec(10, "1", 100), rec(25, "2", 101), rec(30, "3", 100)])
+        real_history_channel(channel, [rec(10, "1", 100), rec(25, "2", 101), rec(30, "3", 100)])
         fetch_map(
             channel,
             {
@@ -334,7 +318,6 @@ async def test_fold_skips_history_when_the_store_cache_is_already_ahead(config_f
     """A live accept committed to the store under the lock; the scheduled
     catch-up's fold must absorb that accept from the cache instead of doing a
     duplicate history read (busy channels were paying ~1 read per count)."""
-    from tests.test_countegrity import _real_history_channel, fetch_map, make_message, rec
 
     channel, _guild = make_channel()
     async with store_cog(config_fr, tmp_path) as cog:
@@ -348,7 +331,7 @@ async def test_fold_skips_history_when_the_store_cache_is_already_ahead(config_f
         store.max_number = 4
         # nothing sits past the cache tip: the absorb's one probe page (the
         # read the stale history fold was about to do anyway) comes back empty
-        _real_history_channel(channel, [])
+        real_history_channel(channel, [])
         fetch_map(channel, {4: make_message(channel, "4", 101, 4)})
 
         await cog._catch_up(channel)
@@ -368,7 +351,6 @@ async def test_busy_channel_pays_one_read_per_fold_not_per_accept(config_fr, tmp
     and every catch-up previously re-read the tail the accept already folded.
     In store mode the absorb folds the accepts from the cache and its one
     probe page reads only the true backlog -- never one read per count."""
-    from tests.test_countegrity import _real_history_channel, fetch_map, make_message, rec
 
     channel, _guild = make_channel()
     async with store_cog(config_fr, tmp_path) as cog:
@@ -376,7 +358,7 @@ async def test_busy_channel_pays_one_read_per_fold_not_per_accept(config_fr, tmp
         await seed_upto(cog, channel, 1, last_author=100, last_message_id=1)
         store = cog._store_for(channel)
         # the catch-up's probe read sees only the true backlog: records 2..6
-        _real_history_channel(channel, [rec(i, str(i), 100 + (i % 3)) for i in range(2, 7)])
+        real_history_channel(channel, [rec(i, str(i), 100 + (i % 3)) for i in range(2, 7)])
         fetch_map(
             channel,
             {i: make_message(channel, str(i), 100 + (i % 3), i) for i in range(2, 7)},
@@ -401,7 +383,6 @@ async def test_fold_absorb_folds_one_page_past_the_cache_tip(config_fr, tmp_path
     jumps the checkpoint to the cached tip and folds one history page past
     it, so a quiet channel's backlog (or an accept that raced the tip fetch)
     is caught up in the same fold instead of stranding a page short."""
-    from tests.test_countegrity import _real_history_channel, fetch_map, make_message, rec
 
     channel, _guild = make_channel()
     async with store_cog(config_fr, tmp_path) as cog:
@@ -411,7 +392,7 @@ async def test_fold_absorb_folds_one_page_past_the_cache_tip(config_fr, tmp_path
         store.entries[4] = 4
         store.mask |= 1 << 4
         store.max_number = 4
-        _real_history_channel(channel, [rec(5, "5", 100), rec(6, "6", 101)])
+        real_history_channel(channel, [rec(5, "5", 100), rec(6, "6", 101)])
         fetch_map(channel, {4: make_message(channel, "4", 101, 4)})
 
         more = await cog._fold_tail(channel, await cog._get_state_fast(channel), page_cap=5)
@@ -430,7 +411,6 @@ async def test_fold_absorb_reports_truncation_past_the_cache_tip(config_fr, tmp_
     """When a whole page sits past the cached tip the absorb reports the same
     'more may remain' truth as a truncated history read, so the audit drain
     keeps folding instead of stopping a page short of the log."""
-    from tests.test_countegrity import _real_history_channel, fetch_map, make_message, rec
 
     channel, _guild = make_channel()
     async with store_cog(config_fr, tmp_path) as cog:
@@ -442,7 +422,7 @@ async def test_fold_absorb_reports_truncation_past_the_cache_tip(config_fr, tmp_
         store.max_number = 4
         # 100 records past the tip: the probe page fills exactly and must
         # report truncation (the 101st record proves more may remain)
-        _real_history_channel(
+        real_history_channel(
             channel,
             [rec(i, str(i), 100 + (i % 3)) for i in range(5, 105)] + [rec(105, "105", 100)],
         )
@@ -465,7 +445,6 @@ async def test_drain_absorb_folds_past_cache_tip_in_one_pass(config_fr, tmp_path
     """The audit drain's first fold absorbs the cache tip and folds one page
     past it, so a quiet channel straddling a page boundary is caught up in
     the same pass instead of stalling a record short of the log."""
-    from tests.test_countegrity import _real_history_channel, fetch_map, make_message, rec
 
     channel, _guild = make_channel()
     async with store_cog(config_fr, tmp_path) as cog:
@@ -477,9 +456,7 @@ async def test_drain_absorb_folds_past_cache_tip_in_one_pass(config_fr, tmp_path
         store.max_number = 4
         # the log holds the cached count's message (104) plus traffic 5,6 that
         # the store never saw; the probe must read after 104 and fold 5,6
-        _real_history_channel(
-            channel, [rec(104, "4", 101), rec(105, "5", 100), rec(106, "6", 101)]
-        )
+        real_history_channel(channel, [rec(104, "4", 101), rec(105, "5", 100), rec(106, "6", 101)])
         fetch_map(channel, {104: make_message(channel, "4", 101, 104)})
 
         await cog._drain_tail(channel, page_cap=5)
@@ -502,7 +479,7 @@ async def test_fold_only_absorbs_still_consistent_counts(config_fr, tmp_path):
     async with store_cog(config_fr, tmp_path) as cog:
         await enable_channel(cog, channel)
         await seed_upto(cog, channel, 3, last_author=101, last_message_id=3)
-        _scan_channel(channel, [rec(4, "4", 100), rec(5, "5", 101), rec(6, "6", 100)])
+        scan_channel(channel, [rec(4, "4", 100), rec(5, "5", 101), rec(6, "6", 100)])
         store = cog._store_for(channel)
         store.entries[5] = 55  # sparse: counts 1,2,3,5 (4 missing)
         store.mask = 0
@@ -543,7 +520,7 @@ async def _lost_store(config_fr, tmp_path, records, *, current, section_size=2):
     path.write_bytes(b"not a countegrity ledger")
 
     cog2 = Countegrity(make_bot(), config=config_fr, store_dir=tmp_path, tuning=tuning)
-    _real_history_channel(channel, records)
+    real_history_channel(channel, records)
     return cog2, channel
 
 
@@ -635,7 +612,7 @@ async def test_truncated_store_rebuilds_from_the_log(config_fr, tmp_path):
     path.write_bytes(path.read_bytes()[: 4 + 3 * 16])
 
     cog2 = Countegrity(make_bot(), config=config_fr, store_dir=tmp_path, tuning=tuning)
-    _real_history_channel(channel, _counts(*range(1, 7)))
+    real_history_channel(channel, _counts(*range(1, 7)))
     try:
         assert cog2._checkpoint_unproven(await cog2._get_state(channel))
         await cog2._audit_channel(channel, drain_pages=0, read_pages=50)

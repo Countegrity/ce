@@ -35,103 +35,30 @@ through the listener, so the assertions are about the state the handlers leave
 behind, not about any lock.
 """
 
-import asyncio
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
-import pytest
 
 from countegrity.countegrity import Tuning
-from tests.test_countegrity import (
-    _ctx_for,
-    _real_history_channel,
+from tests.helpers import (
+    ctx_for,
+    real_history_channel,
+    clean_log,
     cog_with,
+    enable_over_log,
     fetch_map,
+    lag_checkpoint,
     make_channel,
     make_message,
+    payload,
     rec,
     seed_upto,
     standup_notice,
+    wire_events,
 )
 
 _MID_BASE = 1_000_000  # message id of count n is _MID_BASE + n
-
-
-def _clean_log(upto, *, base=_MID_BASE):
-    """A clean alternating log of counts 1..*upto* (message id == base + n)."""
-    return [rec(base + n, str(n), 100 + (n % 2)) for n in range(1, upto + 1)]
-
-
-async def _enable(cog, channel, log):
-    """Enable *channel* over *log*, exactly as ``[p]count setchannel`` does."""
-    _real_history_channel(channel, log)
-    channel.fetch_message = AsyncMock(return_value=None)
-    await cog.count_setchannel.callback(cog, await _ctx_for(channel))
-
-
-async def _lag_checkpoint(cog, channel, log, upto, extra):
-    """Leave the store cache *extra* counts ahead of the durable scalars.
-
-    The state a catch-up or fold leaves behind when it is cancelled or fails
-    between its ingest loop and its save: the cache holds the counts, the
-    checkpoint does not. Returns the extended log.
-    """
-    log = log + [rec(_MID_BASE + n, str(n), 100 + (n % 2)) for n in extra]
-    _real_history_channel(channel, log)
-    channel.fetch_message = AsyncMock(return_value=None)  # force the history fold
-    snapshot = await cog._get_state_fast(channel)
-    real_save = cog._save_state_if_unchanged
-    cancelled = []
-
-    async def cancelling_save(channel_, snapshot_, new_state_):
-        if not cancelled:
-            cancelled.append(True)
-            # a real await point: the cancel lands here, so the fold's ingested
-            # rows sit in the cache but never reach Config
-            asyncio.current_task().cancel()
-            await asyncio.sleep(0)
-        return await real_save(channel_, snapshot_, new_state_)
-
-    cog._save_state_if_unchanged = cancelling_save
-    try:
-        await cog._fold_tail(channel, snapshot, page_cap=5)
-    except asyncio.CancelledError:
-        pass  # the fold cancelled itself, as a superseded catch-up does
-    finally:
-        cog._save_state_if_unchanged = real_save
-    assert cancelled, "harness: the fold never reached its save"
-    # the rows moved, the durable scalars did not (the store's derived fields
-    # lag them until a refresh, which is the state under test)
-    entries = cog._store_for(channel).entries
-    assert extra[-1] in entries, "harness: no rows past the checkpoint"
-    assert (await cog._get_state(channel))["current"] == upto, "harness: no lag"
-    return log
-
-
-def _event_payload(channel_id, message_id):
-    """A raw gateway payload: the delete and edit events both read only these
-    two fields."""
-    payload = MagicMock()
-    payload.channel_id = channel_id
-    payload.message_id = message_id
-    return payload
-
-
-def _wire_events(cog, channel):
-    """Let the raw event handlers resolve *channel* from the bot."""
-    cog.bot.get_channel = MagicMock(return_value=channel)
-    cog.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
-
-
-@pytest.fixture
-async def cc(config_fr):
-    """A store-mode cog with counting enabled in a fresh channel (as in the
-    rest of the suite; the auto-detected Red data dir makes it store mode)."""
-    channel, _guild = make_channel()
-    async with cog_with(config_fr) as cog:
-        assert cog._store_mode()
-        yield cog, channel
 
 
 # --------------------------------------------------------------------------- #
@@ -148,9 +75,9 @@ async def test_enable_aborts_when_the_scan_read_fails(config_fr):
     last_message_id) is unrecoverable, because every fold returns early
     without a checkpoint, the sweep returns early below count 1, and
     ``_checkpoint_unproven`` is false at current=0."""
-    log = _clean_log(1671)  # the channel really holds 1671 counts
+    log = clean_log(1671, base=_MID_BASE)  # the channel really holds 1671 counts
     channel, _guild = make_channel()
-    _real_history_channel(channel, log)
+    real_history_channel(channel, log)
 
     async def failing_history(*, limit, after, oldest_first):
         raise discord.HTTPException(MagicMock(status=502), "transient")
@@ -159,7 +86,7 @@ async def test_enable_aborts_when_the_scan_read_fails(config_fr):
     channel.history = MagicMock(side_effect=failing_history)
     channel.fetch_message = AsyncMock(return_value=None)
     async with cog_with(config_fr) as cog:
-        ctx = await _ctx_for(channel)
+        ctx = await ctx_for(channel)
         await cog.count_setchannel.callback(cog, ctx)
 
         state = await cog._get_state(channel)
@@ -182,7 +109,7 @@ async def test_enable_aborts_when_the_scan_read_fails(config_fr):
 # --------------------------------------------------------------------------- #
 
 
-async def test_tip_delete_while_the_checkpoint_lags_does_not_freeze(cc):
+async def test_tip_delete_while_the_checkpoint_lags_does_not_freeze(store_cc):
     """A deleted tip count leaves no hole: nothing above it depends on it, so
     the checkpoint rolls back and the count can be written again. The handler
     decides that by comparing the deleted count with ``state["current"]`` --
@@ -190,11 +117,11 @@ async def test_tip_delete_while_the_checkpoint_lags_does_not_freeze(cc):
     tip* looks like a mid-sequence count and the channel freezes behind a
     repair notice instead (``_handle_message`` deletes every message while a
     notice is pending)."""
-    cog, channel = cc
-    log = _clean_log(20)
-    await _enable(cog, channel, log)
-    await _lag_checkpoint(cog, channel, log, 20, (21, 22, 23))
-    _wire_events(cog, channel)
+    cog, channel = store_cc
+    log = clean_log(20, base=_MID_BASE)
+    await enable_over_log(cog, channel, log)
+    await lag_checkpoint(cog, channel, log, 20, (21, 22, 23))
+    wire_events(cog, channel)
     cog.tuning = replace(cog.tuning, repair_notice_debounce_seconds=0.0)
     cog._notice_is_most_recent = AsyncMock(return_value=True)
     standup_notice(channel)  # a re-posted notice resolves to a real message
@@ -202,7 +129,7 @@ async def test_tip_delete_while_the_checkpoint_lags_does_not_freeze(cc):
     fetch_map(channel, {_MID_BASE + 22: make_message(channel, "22", 100, _MID_BASE + 22)})
 
     # the author deletes the channel's visible tip (count 23)
-    await cog.on_raw_message_delete(_event_payload(channel.id, _MID_BASE + 23))
+    await cog.on_raw_message_delete(payload(channel.id, _MID_BASE + 23))
     queued = cog._repair_notices.get(channel.id)
     if queued is not None:
         await queued  # a queued re-post is debounced; run it out
@@ -220,17 +147,17 @@ async def test_tip_delete_while_the_checkpoint_lags_does_not_freeze(cc):
     assert channel.id not in cog._repair_args
 
 
-async def test_tip_edit_while_the_checkpoint_lags_does_not_freeze(cc):
+async def test_tip_edit_while_the_checkpoint_lags_does_not_freeze(store_cc):
     """A tip that no longer reads as its count is auto-enforced: the message
     is deleted and the count rolls back, with the same transient notice as any
     other automatic enforcement. The edit handler picks that branch with the
     same stale comparison as the delete handler, so a lagging checkpoint turns
     it into a freeze instead."""
-    cog, channel = cc
-    log = _clean_log(20)
-    await _enable(cog, channel, log)
-    await _lag_checkpoint(cog, channel, log, 20, (21, 22, 23))
-    _wire_events(cog, channel)
+    cog, channel = store_cc
+    log = clean_log(20, base=_MID_BASE)
+    await enable_over_log(cog, channel, log)
+    await lag_checkpoint(cog, channel, log, 20, (21, 22, 23))
+    wire_events(cog, channel)
     cog.tuning = replace(cog.tuning, repair_notice_debounce_seconds=0.0)
     cog._notice_is_most_recent = AsyncMock(return_value=True)
     standup_notice(channel)  # a re-posted notice resolves to a real message
@@ -238,7 +165,7 @@ async def test_tip_edit_while_the_checkpoint_lags_does_not_freeze(cc):
     anchor = make_message(channel, "22", 100, _MID_BASE + 22)
     fetch_map(channel, {_MID_BASE + 23: broken, _MID_BASE + 22: anchor})
 
-    await cog.on_raw_message_edit(_event_payload(channel.id, _MID_BASE + 23))
+    await cog.on_raw_message_edit(payload(channel.id, _MID_BASE + 23))
     queued = cog._repair_notices.get(channel.id)
     if queued is not None:
         await queued
@@ -257,7 +184,7 @@ async def test_tip_edit_while_the_checkpoint_lags_does_not_freeze(cc):
     assert int(state["current"]) == 22
 
 
-async def test_audit_does_not_reread_the_log_for_a_lagging_checkpoint(cc):
+async def test_audit_does_not_reread_the_log_for_a_lagging_checkpoint(store_cc):
     """``_checkpoint_unproven`` reads ``len(entries) != current`` as "the
     ledger rows are gone", but an adopted ledger writes its accepts straight
     into the store cache, which then sits ahead of the durable scalars until a
@@ -266,10 +193,10 @@ async def test_audit_does_not_reread_the_log_for_a_lagging_checkpoint(cc):
     sweep answers a two-count lag by re-reading the whole channel log from the
     beginning (a whole-log recovery read, where a single drain from the
     checkpoint would have healed the lag)."""
-    cog, channel = cc
-    log = _clean_log(100)
-    await _enable(cog, channel, log)
-    await _lag_checkpoint(cog, channel, log, 100, (101, 102))
+    cog, channel = store_cc
+    log = clean_log(100, base=_MID_BASE)
+    await enable_over_log(cog, channel, log)
+    await lag_checkpoint(cog, channel, log, 100, (101, 102))
 
     # record where every history read of the sweep starts
     reads = []
@@ -317,7 +244,7 @@ async def test_off_span_number_early_in_the_log_is_not_a_breach(config_fr):
         rec(4, "4", 101),
         rec(5, "5", 100),
     ]
-    _real_history_channel(channel, log)
+    real_history_channel(channel, log)
     fetch_map(
         channel,
         {
