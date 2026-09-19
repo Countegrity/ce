@@ -77,6 +77,7 @@ def make_message(
     message.created_at = created_at or datetime.now(timezone.utc)
     message.pinned = pinned
     message.delete = AsyncMock()
+    message.edit = AsyncMock()
     return message
 
 
@@ -347,9 +348,17 @@ def _wipe_state(*, kind="delete"):
 async def _ctx_for(channel):
     ctx = MagicMock()
     ctx.channel = channel
-    ctx.send = AsyncMock()
+    # commands that post a reply and edit it as they work (setchannel's
+    # validation) need a real message back from send
+    ctx.send = AsyncMock(return_value=make_message(channel, "reply", 999, 500, bot=True))
     ctx.message = make_message(channel, "!count allowsame", 100, 50)
     return ctx
+
+
+def final_reply(ctx):
+    """The text the command's reply shows last: its last edit, else the send."""
+    edits = ctx.send.return_value.edit.await_args_list
+    return edits[-1].kwargs["content"] if edits else ctx.send.await_args.args[0]
 
 
 def rec(message_id, content, author_id, **kw):
@@ -1372,7 +1381,7 @@ async def test_sweep_heals_restored_edit_notice(cc):
     assert state["current"] == 3  # the checkpoint itself did not move
 
 
-# takeover (setchannel scan): accept only empty or a clean 1..n sequence
+# enable validation (setchannel): accept only empty or a clean 1..n sequence
 
 
 async def test_sweep_replaces_a_notice_whose_anchor_is_gone(cc):
@@ -1409,13 +1418,19 @@ async def test_sweep_replaces_a_notice_whose_anchor_is_gone(cc):
     assert await cog._fetch_or_none(channel, 20) is not None  # confirmable anchor
 
 
-async def test_takeover_derives_existing_sequence(cc):
+async def enable_scan(cog, channel):
+    """The whole-log validation plus the state it enables, as the command does."""
+    scan = await cog._scan_log(channel)
+    return scan, cog._enable_state(scan) if scan.ok else None
+
+
+async def test_enable_derives_existing_sequence(cc):
     cog, channel = cc
     _scan_channel(channel, [rec(1, "1", 100), rec(3, "2", 101), rec(4, "3", 100)])
-    state, reason, violations, auto_threshold = await cog._takeover_state(channel)
-    assert reason is None
-    assert violations == []
-    assert auto_threshold is False
+    scan, state = await enable_scan(cog, channel)
+    assert scan.ok and scan.reason is None
+    assert list(scan.violations) == []
+    assert scan.auto_threshold is False
     assert state["current"] == 3
     assert state["ledger"] == {"1": 1, "2": 3, "3": 4}
     assert state["last_message_id"] == 4
@@ -1423,16 +1438,16 @@ async def test_takeover_derives_existing_sequence(cc):
     channel.delete_messages.assert_not_awaited()
 
 
-async def test_takeover_preserves_same_author_history(cc):
+async def test_enable_preserves_same_author_history(cc):
     # bot-era channel: the same person counted 1-3. The only rule-breaks are
     # historical same-author increments, so the enable succeeds and freezes
     # the author-lock point at the current count.
     cog, channel = cc
     _scan_channel(channel, [rec(1, "1", 100), rec(2, "2", 100), rec(3, "3", 100)])
-    state, reason, violations, auto_threshold = await cog._takeover_state(channel)
-    assert reason is None
-    assert violations == []
-    assert auto_threshold is True
+    scan, state = await enable_scan(cog, channel)
+    assert scan.ok and scan.reason is None
+    assert list(scan.violations) == []
+    assert scan.auto_threshold is True
     assert state["current"] == 3
     assert state["ledger"] == {"1": 1, "2": 2, "3": 3}
     assert state["allow_same_before"] == 3  # lock enforced from 4 on
@@ -1454,37 +1469,38 @@ async def test_takeover_preserves_same_author_history(cc):
         ([(1, "1", 100), (2, "lol", 101), (3, "2", 101)], None, [NOT_A_COUNT]),
     ],
 )
-async def test_takeover_refusals(cc, records, reason_part, kinds):
+async def test_enable_refusals(cc, records, reason_part, kinds):
     cog, channel = cc
     _scan_channel(
         channel,
         [rec(mid, content, author) for mid, content, author in records],
     )
-    state, reason, violations, auto_threshold = await cog._takeover_state(channel)
+    scan, state = await enable_scan(cog, channel)
+    assert not scan.ok
     assert state is None
-    assert auto_threshold is False
+    assert scan.auto_threshold is False
     if reason_part is not None:
-        assert reason_part in reason
+        assert reason_part in scan.reason
     if kinds is not None:
-        assert [v.kind for _r, v in violations] == kinds
+        assert [v.kind for _r, v in scan.violations] == kinds
     else:
-        assert violations
+        assert scan.violations
     channel.delete_messages.assert_not_awaited()
 
 
-async def test_takeover_empty_channel_enables_fresh(cc):
+async def test_enable_empty_channel_enables_fresh(cc):
     cog, channel = cc
     _scan_channel(channel, [])
-    state, reason, violations, auto_threshold = await cog._takeover_state(channel)
-    assert reason is None
-    assert violations == []
+    scan, state = await enable_scan(cog, channel)
+    assert scan.ok and scan.reason is None
+    assert list(scan.violations) == []
     assert state["current"] == 0
     assert state["ledger"] == {}
     assert state["last_message_id"] is None
     channel.delete_messages.assert_not_awaited()
 
 
-def test_takeover_refusal_text_points_at_offenders():
+def test_enable_refusal_text_points_at_offenders():
     records = [
         rec(1, "lol", 100),
         rec(2, "57", 101),
@@ -1495,7 +1511,7 @@ def test_takeover_refusal_text_points_at_offenders():
         (records[0], MagicMock(kind=NOT_A_COUNT, number=None, expected=1)),
         (records[1], MagicMock(kind=GAP_JUMP, number=57, expected=1)),
     ]
-    text = cog._takeover_refusal_text(channel, "reason text", violations)
+    text = cog._enable_refusal_text(channel, "reason text", violations)
     # breakdown by rule
     assert "1 non-count message" in text
     assert "1 off-sequence number" in text
@@ -1510,10 +1526,10 @@ def test_takeover_refusal_text_points_at_offenders():
     assert "`57`" in text
 
 
-def test_takeover_refusal_text_returns_reason_when_no_violations():
+def test_enable_refusal_text_returns_reason_when_no_violations():
     channel, _guild = make_channel()
     cog = Countegrity(make_bot())
-    assert cog._takeover_refusal_text(channel, "reason text", []) == "reason text"
+    assert cog._enable_refusal_text(channel, "reason text", []) == "reason text"
 
 
 # setchannel command: the Message Content intent gate comes before anything else
@@ -1537,7 +1553,7 @@ async def test_setchannel_refuses_without_message_content_intent(config_fr):
 
 
 async def test_setchannel_intent_refusal_keeps_existing_state(config_fr):
-    # The gate runs before the takeover scan, so a channel that is already
+    # The gate runs before the log validation, so a channel that is already
     # enabled is never re-validated (and never deleted) while the intent is off.
     channel, _guild = make_channel()
     bot = make_bot()
@@ -1567,25 +1583,22 @@ async def test_setchannel_enables_empty_channel_with_intent(config_fr):
     )
     channel.permissions_for.return_value = perms
     async with cog_with(config_fr) as cog:
-        ctx = MagicMock(channel=channel)
-        ctx.send = AsyncMock()
+        ctx = await _ctx_for(channel)
         await cog.count_setchannel.callback(cog, ctx, channel)
-    ctx.send.assert_awaited_once()
-    assert "Counting enabled" in ctx.send.await_args.args[0]
+    assert "Counting enabled" in final_reply(ctx)
     state = await cog._get_state(channel)
     assert state is not None and state["current"] == 0
     assert state["ledger"] == {}
 
 
-async def test_setchannel_reconciles_log_larger_than_the_scan_cap(config_fr):
-    # A channel whose log is longer than the takeover scan cap must be fully
-    # reconciled before the enable completes: the checkpoint reaches the true
-    # tip, so the channel's real next count is accepted instead of deleted as
-    # a gap jump against a stale checkpoint.
-    # Scaled down: scan cap 3 pages (300 records), folds of 1 page (100), on a
-    # 500-count channel — the production shape of a >1,000,000-count channel
-    # against ENABLE_PAGE_CAP / CATCH_UP_PAGE_CAP.
-    tuning = Tuning(enable_page_cap=3, catch_up_page_cap=1)
+async def test_setchannel_validates_a_log_larger_than_the_chunk(config_fr):
+    # A channel whose log does not fit one chunk of the streaming validation
+    # must be read to its end before the enable completes: the checkpoint
+    # reaches the true tip, so the channel's real next count is accepted
+    # instead of deleted as a gap jump against a stale checkpoint.
+    # Scaled down: 100-record chunks on a 500-count channel — the production
+    # shape of a >1,000,000-count channel against ENABLE_CHUNK_PAGES.
+    tuning = Tuning(enable_chunk_pages=1)
     channel, _guild = make_channel()
     perms = discord.Permissions.none()
     perms.update(
@@ -1598,14 +1611,13 @@ async def test_setchannel_reconciles_log_larger_than_the_scan_cap(config_fr):
     N = 500
     _real_history_channel(channel, [rec(1000 + i, str(i), 100 + (i % 2)) for i in range(1, N + 1)])
     async with cog_with(config_fr, tuning=tuning) as cog:
-        ctx = MagicMock(channel=channel)
-        ctx.send = AsyncMock()
+        ctx = await _ctx_for(channel)
         await cog.count_setchannel.callback(cog, ctx, channel)
         state = await cog._get_state(channel)
-        # reconciled all the way to the true tip, not parked at the scan cap
+        # validated all the way to the true tip, not parked at a read chunk
         assert state["current"] == N
         assert state["last_message_id"] == 1000 + N
-        assert "Next count: 501" in ctx.send.await_args.args[0]
+        assert "Next count: 501" in final_reply(ctx)
         # the channel's real next count is accepted, never deleted
         real = make_message(channel, str(N + 1), 102, 3000 + N)
         await cog._handle_message(real)
@@ -2380,14 +2392,14 @@ def test_repair_notice_texts_huge_counts_stay_bounded():
     assert "1.000000e+30" in text
 
 
-def test_takeover_refusal_text_huge_count_stays_bounded():
+def test_enable_refusal_text_huge_count_stays_bounded():
     # a refusal must not echo a 2000-digit token either: it would push the
     # reply past Discord's length limit
     records = [rec(1, "9" * 2000, 101)]
     channel, _guild = make_channel()
     cog = Countegrity(make_bot())
     violations = [(records[0], MagicMock(kind=GAP_JUMP, number=int("9" * 2000), expected=1))]
-    text = cog._takeover_refusal_text(channel, "reason text", violations)
+    text = cog._enable_refusal_text(channel, "reason text", violations)
     assert len(text) <= 2000
     assert "e+2000" in text
 

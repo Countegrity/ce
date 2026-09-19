@@ -29,7 +29,7 @@ import io
 import logging
 import time
 from collections import Counter
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -41,6 +41,14 @@ from redbot.core.bot import Red
 from redbot.core.utils.chat_formatting import humanize_number, inline
 
 from .audit import SectionStep, next_section, replay_section, span_missing
+from .enable import (
+    EnableScan,
+    LogValidator,
+    PendingEnable,
+    PendingEvent,
+    replay_events,
+    violation_reason,
+)
 from .ledger import (
     ACCEPTED,
     DUPLICATE,
@@ -97,7 +105,8 @@ HISTORY_PAGE_SLEEP_SECONDS = 0.2  # pacing between history requests (rate-limit 
 AUDIT_DRAIN_PAGES = 10  # tail fold: history requests the audit may spend per channel per pass
 AUDIT_MAX_PASS_SECTIONS = 8  # adaptive sweep backlog ceiling per pass
 AUDIT_FRESHNESS_HOURS = 24  # re-derive a section again after this long, even with no gateway gap
-ENABLE_PAGE_CAP = 10_000  # history requests the takeover scan may cover
+ENABLE_CHUNK_PAGES = 20  # history requests per chunk of the enable's whole-log read
+ENABLE_PAGE_CAP = 10_000  # history requests the checkpoint-recovery scan may cover
 CATCH_UP_PAGE_CAP = 5  # history requests per catch-up
 CATCH_UP_DEBOUNCE_SECONDS = 2.0  # quiet period before a catch-up re-evaluates
 LIVE_NOTICE_COOLDOWN_SECONDS = 5.0  # coalesce break notices within this window
@@ -111,7 +120,7 @@ class Tuning:
 
     Injected (not monkeypatched): every scaled-down unit test builds a
     :class:`Countegrity` with a small-scale ``Tuning`` so the same code paths
-    run against tiny caps (a 300-message takeover scan, 100-count sections)
+    run against tiny caps (a 300-record enable scan, 100-count sections)
     instead of the full million-record production sizes.
     """
 
@@ -122,6 +131,7 @@ class Tuning:
     audit_drain_pages: int = AUDIT_DRAIN_PAGES
     audit_max_pass_sections: int = AUDIT_MAX_PASS_SECTIONS
     audit_freshness_hours: float = AUDIT_FRESHNESS_HOURS
+    enable_chunk_pages: int = ENABLE_CHUNK_PAGES
     enable_page_cap: int = ENABLE_PAGE_CAP
     catch_up_page_cap: int = CATCH_UP_PAGE_CAP
     catch_up_debounce_seconds: float = CATCH_UP_DEBOUNCE_SECONDS
@@ -190,6 +200,36 @@ class WipeConfirmationView(discord.ui.View):
         await self.cog._confirm_wipe(interaction)
 
 
+class _ProgressReply:
+    """The reply of a command that works for a while: posted once, then edited.
+
+    Used by ``setchannel``, whose whole-log validation can run for minutes; the
+    invoker must be able to tell that apart from a hang. An edit that cannot
+    land (the message was deleted, the channel rate-limits) falls back to a
+    fresh message so the outcome still reaches the invoker, and a send that
+    fails too is swallowed rather than failing the work.
+    """
+
+    def __init__(self, ctx: commands.Context) -> None:
+        self._ctx = ctx
+        self._message: Optional[discord.Message] = None
+
+    async def post(self, text: str) -> None:
+        self._message = await self._ctx.send(text)
+
+    async def update(self, text: str) -> None:
+        """Show *text*: an edit of the posted reply, or a fresh message if not."""
+        message = self._message
+        if message is not None:
+            try:
+                await message.edit(content=text)
+                return
+            except (discord.Forbidden, discord.HTTPException):
+                pass  # rate-limited or gone: post a fresh message instead
+        with contextlib.suppress(discord.Forbidden, discord.HTTPException):
+            self._message = await self._ctx.send(text)
+
+
 class _AuthorLockKeyword(commands.Converter):
     """The leading `before`/`off` keyword of ``count allowsame``.
 
@@ -250,6 +290,10 @@ class Countegrity(commands.Cog):
 
         self._audit_task: Optional[asyncio.Task] = None
         self._catch_ups: dict[int, asyncio.Task] = {}
+        # Channels whose log is currently being validated by ``setchannel``:
+        # their live events are queued here and replayed into the derivation,
+        # instead of being handled (there is no checkpoint yet) or dropped.
+        self._pending_enables: dict[int, PendingEnable] = {}
         self._locks: dict[int, asyncio.Lock] = {}
         self._live_notices: dict[int, tuple[discord.Message, float]] = {}
         self._notice_cleanup_tasks: dict[int, asyncio.Task] = {}
@@ -283,6 +327,9 @@ class Countegrity(commands.Cog):
         self._notice_cleanup_tasks.clear()
         self._repair_notices.clear()
         self._repair_args.clear()  # a queued breach must not freeze a channel after unload
+        for pending in self._pending_enables.values():
+            pending.close_now()  # a running validation's events go back to the live path
+        self._pending_enables.clear()
         for task in tasks:
             task.cancel()
         if tasks:
@@ -588,7 +635,7 @@ class Countegrity(commands.Cog):
     def _mark_sections_verified(self, state: dict[str, Any], current: int) -> None:
         """Stamp every section an enable scan just re-derived as fresh.
 
-        The takeover replays the log from the channel start, so every section
+        The enable scan replays the log from the channel start, so every section
         covering ``1..current`` was verified by that read; recording it keeps
         the sweep from re-reading the same log for nothing within the freshness
         window. Only a scan that read the whole log calls this: a truncated
@@ -739,6 +786,11 @@ class Countegrity(commands.Cog):
             return
         if await self.bot.cog_disabled_in_guild(self, guild):
             return
+        pending = self._pending_enables.get(channel.id)
+        if pending is not None and await pending.record(
+            PendingEvent.message(self._record_from_message(message))
+        ):
+            return  # the enable's validation replays it against the derivation
         async with self._lock_for(channel.id):
             await self._handle_message(message)
 
@@ -793,6 +845,9 @@ class Countegrity(commands.Cog):
             return
         if channel.id in self._repairing:
             return  # mid-wipe: these deletions are ours
+        pending = self._pending_enables.get(channel.id)
+        if pending is not None and await pending.record(PendingEvent.delete(payload.message_id)):
+            return  # a counted message deleted mid-validation refuses the enable
         async with self._lock_for(channel.id):
             await self._handle_deleted_message(channel, payload.message_id)
 
@@ -813,6 +868,11 @@ class Countegrity(commands.Cog):
             return
         if channel.id in self._repairing:
             return  # mid-wipe: these deletions are ours
+        pending = self._pending_enables.get(channel.id)
+        if pending is not None and await pending.record(
+            *[PendingEvent.delete(message_id) for message_id in payload.message_ids]
+        ):
+            return
         async with self._lock_for(channel.id):
             for message_id in sorted(payload.message_ids, reverse=True):
                 await self._handle_deleted_message(channel, message_id)
@@ -872,6 +932,9 @@ class Countegrity(commands.Cog):
                 "Message Content intent is unavailable; standing down in %s", channel.id
             )
             return
+        pending = self._pending_enables.get(channel.id)
+        if pending is not None and await pending.record(PendingEvent.edit(payload.message_id)):
+            return  # the validated content is gone: the enable refuses on replay
         async with self._lock_for(channel.id):
             state = await self._get_state(channel)
             if state is None:
@@ -969,6 +1032,9 @@ class Countegrity(commands.Cog):
             self._cancel_task(self._catch_ups, channel.id)
             self._cancel_task(self._repair_notices, channel.id)
             self._repair_args.pop(channel.id, None)
+            pending = self._pending_enables.pop(channel.id, None)
+            if pending is not None:
+                pending.close_now()  # the channel is gone: the enable will refuse
 
     # ------------------------------------------------------------------ #
     # live notices
@@ -1117,19 +1183,19 @@ class Countegrity(commands.Cog):
         await self._fold_tail(channel, snapshot, page_cap=self.tuning.catch_up_page_cap)
 
     async def _reconcile_tail(self, channel: discord.TextChannel) -> None:
-        """Fold everything newer than the takeover scan before live counting.
+        """Fold everything newer than a re-derived checkpoint before live counting.
 
-        The enable scan is capped (``enable_page_cap`` pages); a channel
-        whose log is longer is still enabled only once the whole unread tail
-        is folded into the checkpoint, so the first live counts are judged
-        against the true tip instead of being deleted as gap jumps. Folds in
-        bounded pages; the lock is held by the caller so no live traffic can
-        outrun it.
+        The checkpoint recovery scan is capped (``enable_page_cap`` pages); a
+        channel whose log is longer is still restored only once the whole
+        unread tail is folded into the derivation, so the first live counts
+        are judged against the true tip instead of being deleted as gap jumps.
+        Folds in bounded pages; the lock is held by the caller so no live
+        traffic can outrun it.
 
-        Read-only (``enforce=False``): enabling is documented to delete
+        Read-only (``enforce=False``): the recovery is documented to delete
         nothing, so the unvalidated tail is folded for its checkpoint only --
         its violations are left for the daily sweep to enforce, never deleted
-        on sight by the enable.
+        on sight by the recovery.
         """
         while True:
             snapshot = await self._get_state(channel)
@@ -1163,8 +1229,9 @@ class Countegrity(commands.Cog):
 
         ``enforce=False`` validates without enforcing: rule-breaking records
         are skipped over instead of deleted, and no break notice is posted.
-        Callers that must not touch the log (the enable-time reconcile) use
-        it; the daily sweep enforces what they leave behind.
+        Callers that must not touch the log (the checkpoint recovery that
+        restored a lost ledger) use it; the daily sweep enforces what they
+        leave behind.
         """
         if self._content_intent_missing():
             log.warning("Message Content intent is unavailable; not folding %s", channel.id)
@@ -1511,7 +1578,7 @@ class Countegrity(commands.Cog):
         The store is not a source of truth: when its file is corrupted or
         missing, Config still records the count but the rows that prove it are
         gone, so the sweep has no prefix to cross and live traffic is ignored.
-        The whole log is replayed exactly like a takeover scan (bounded by
+        The whole log is replayed exactly like an enable validation (bounded by
         ``enable_page_cap``) and the derivation adopted, with the tail
         reconciled so even a channel longer than the cap is fully restored.
         Nothing is deleted here.
@@ -1567,7 +1634,7 @@ class Countegrity(commands.Cog):
             ledger, limit = strict.ledger, stored_limit
         else:
             # Historical same-author increments (a lenient-bot log): keep them
-            # and freeze the author lock at the derived tip, like a takeover.
+            # and freeze the author lock at the derived tip, like an enable.
             ledger, limit = permissive.ledger, permissive.ledger.current
         new_state = self._state_from_ledger(state, ledger)
         new_state["allow_same_before"] = int(limit)
@@ -2046,10 +2113,10 @@ class Countegrity(commands.Cog):
         production shape where ``audit_section_size == audit_read_pages * 100``)
         must prove complete, so the read probes one record past the cap and
         only then reports truncation. A read cut off by an error is also
-        ``truncated``, and ``failed`` tells the two apart: a caller that can
-        only defer to a later read of the *same range* (the takeover's tail
-        reconcile) may treat a capped read as complete-up-to-the-cap, but a
-        failed one says nothing about where the log ends and must be refused.
+        ``truncated``, and ``failed`` tells the two apart: a caller that
+        continues past the range it read (the enable's next chunk) may treat a
+        capped read as complete-up-to-the-cap, but a failed one says nothing
+        about where the log ends and must be refused.
 
         Requests are paced at page boundaries (every 100 records; ``sleep``
         fires only when the next page is actually about to be fetched) so a
@@ -2719,10 +2786,14 @@ class Countegrity(commands.Cog):
     ) -> None:
         """Enable counting in this channel, or in the channel you pass.
 
-        The existing log is evaluated on enable: accepted only when the
-        channel is empty or its whole log is a clean sequence from 1, so an
-        accidental enable never wipes a channel's history. The bot needs
-        View Channel, Send Messages, Read Message History and Manage
+        The existing log is validated in full on enable: accepted only when
+        the channel is empty or its whole log is a clean sequence from 1, so
+        an accidental enable never wipes a channel's history. Reading the
+        whole log takes a while on a long channel, so the reply is edited with
+        the running progress, and the messages, deletions and edits the
+        channel receives meanwhile are replayed into the derived checkpoint --
+        the enable is refused if they leave the log no longer clean. The bot
+        needs View Channel, Send Messages, Read Message History and Manage
         Messages there, plus the Message Content intent.
         """
         channel = channel or ctx.channel
@@ -2739,183 +2810,217 @@ class Countegrity(commands.Cog):
                 f"The bot lacks these permissions in {channel.mention}: {', '.join(inline(p) for p in missing)}."
             )
             return
+        pending = PendingEnable()
         async with self._lock_for(channel.id):
             if await self._get_state(channel) is not None:
                 await ctx.send(f"Counting is already enabled in {channel.mention}.")
                 return
-            state, reason, violations, auto_threshold = await self._takeover_state(channel)
-            if state is None:
-                await ctx.send(self._takeover_refusal_text(channel, reason, violations))
-                return
-            await self._save_state(channel, state)
-            # Reconcile the whole log newer than the takeover read (a channel
-            # larger than the enable cap) before live counting resumes: the
-            # checkpoint must reach the true tip, or every real count above
-            # the scan's cap would be rejected as a gap jump.
-            await self._reconcile_tail(channel)
-            # The reply must speak from the reconciled checkpoint, not the
-            # takeover snapshot: ``state`` was derived from a capped scan.
-            state = await self._get_state(channel)
-            if state is None:
+            if channel.id in self._pending_enables:
                 await ctx.send(
-                    f"Counting enabled in {channel.mention}, but its state is already gone."
+                    f"A validation of {channel.mention} is already running; wait for it "
+                    "to finish and run this command again if it refuses."
                 )
                 return
-        reply = f"Counting enabled in {channel.mention}. "
-        if auto_threshold:
-            limit = int(state["allow_same_before"])
-            reply += (
-                f"Historical same-author counts up to {_format_number(limit)} were kept; "
-                f"from {_format_number(limit + 1)} on, counts must alternate between people. "
-            )
-        reply += f"Next count: {_format_number(int(state['current']) + 1)}."
-        await ctx.send(reply)
+            # From here the channel's events are queued for the validation
+            # instead of being handled: there is no checkpoint yet, so the live
+            # path could only drop them.
+            self._pending_enables[channel.id] = pending
+        try:
+            reply = _ProgressReply(ctx)
+            await reply.post(self._validating_text(channel))
 
-    def _takeover_unreadable(
-        self, channel: discord.TextChannel
-    ) -> tuple[None, str, list[tuple[Record, Verdict]], bool]:
-        """The refusal for a takeover scan whose read cannot be trusted."""
+            async def progress(messages: int) -> None:
+                await reply.update(self._validating_progress_text(channel, messages))
+
+            gap_marker = self._last_gap_ended_at
+            scan = await self._scan_log(channel, progress=progress)
+            if not scan.ok:
+                await reply.update(
+                    self._enable_refusal_text(channel, scan.reason, scan.violations)
+                )
+                return
+            if self._gateway_down_at is not None or self._last_gap_ended_at != gap_marker:
+                # The websocket dropped while the log was read: events in that
+                # window never reached the queue, so the derivation cannot be
+                # trusted to hold the channel's whole log. Refuse and retry.
+                await reply.update(self._disconnected_while_validating_text(channel))
+                return
+            # The read is not a snapshot: close the queue under the channel
+            # lock, so every event the listeners recorded is replayed here and
+            # everything landing from now on is handled by the live path (the
+            # lock orders it after the save).
+            async with self._lock_for(channel.id):
+                events = await pending.close()
+                detached, tip = replay_events(scan.ledger, scan.tip, events)
+                if detached is None:
+                    state = self._enable_state(scan, tip)
+                    await self._save_state(channel, state)
+            if detached is not None:
+                await reply.update(self._changed_while_validating_text(channel, detached))
+                return
+            text = f"Counting enabled in {channel.mention}. "
+            if scan.auto_threshold:
+                limit = int(state["allow_same_before"])
+                text += (
+                    f"Historical same-author counts up to {_format_number(limit)} were kept; "
+                    f"from {_format_number(limit + 1)} on, counts must alternate between people. "
+                )
+            text += f"Next count: {_format_number(int(state['current']) + 1)}."
+            await reply.update(text)
+        finally:
+            if self._pending_enables.get(channel.id) is pending:  # never another run's queue
+                self._pending_enables.pop(channel.id, None)
+
+    @staticmethod
+    def _validating_text(channel: discord.TextChannel) -> str:
+        """The wait notice posted while the whole log is validated."""
         return (
-            None,
-            (
-                f"Counting is not enabled in {channel.mention}: the channel log "
-                "could not be fully read, so it cannot be validated. Nothing was "
-                "changed; run this command again."
-            ),
-            [],
-            False,
+            f"Validating the log of {channel.mention} before enabling counting. "
+            "This can take a while on a long channel; I will edit this message as I go."
         )
 
-    async def _takeover_state(
-        self, channel: discord.TextChannel
-    ) -> tuple[Optional[dict[str, Any]], Optional[str], list[tuple[Record, Verdict]], bool]:
-        """Derive the checkpoint from the existing log, or report why not.
+    @staticmethod
+    def _validating_progress_text(channel: discord.TextChannel, messages: int) -> str:
+        """The reply while the validation is still reading."""
+        return (
+            f"Validating the log of {channel.mention}: "
+            f"{_format_number(messages)} messages read so far..."
+        )
 
-        Enabling is accepted only for an empty channel or a log that replays
-        as a clean sequence from 1; a log that only breaks the author lock
-        (a lenient-bot channel) is accepted with the lock frozen at the
-        current count, so alternation is enforced from the next count on.
-        Any other violation refuses the enable and deletes nothing.
-        Returns ``(state, None, [], auto_threshold)`` to enable, else
-        ``(None, reason, violations, False)`` where *violations* are the
-        exact rule-breaking records that caused the refusal.
+    @staticmethod
+    def _changed_while_validating_text(channel: discord.TextChannel, detail: str) -> str:
+        """The refusal for a log that changed under a running validation."""
+        return (
+            f"Counting is not enabled in {channel.mention}: the channel changed while its "
+            f"log was being validated ({detail}). Nothing was changed; run this command "
+            "again."
+        )
 
-        The read is capped at ``enable_page_cap`` pages: a channel longer
-        than that is validated up to the cap and the tail is reconciled by
-        the caller (``count_setchannel``) before live counting resumes. That
-        deferral is only sound for a read the cap *stopped*: a read cut off by
-        an error says nothing about where the log ends, and the tail fold
-        cannot repair the short checkpoint when its own read fails too, so such
-        a scan refuses the enable outright.
+    @staticmethod
+    def _disconnected_while_validating_text(channel: discord.TextChannel) -> str:
+        """The refusal for a validation that ran through a gateway gap."""
+        return (
+            f"Counting is not enabled in {channel.mention}: the bot lost its connection to "
+            "Discord while the log was being validated, so messages changed in that window "
+            "may have gone unobserved. Nothing was changed; run this command again."
+        )
+
+    async def _scan_log(
+        self,
+        channel: discord.TextChannel,
+        *,
+        progress: Optional[Callable[[int], Awaitable[None]]] = None,
+    ) -> EnableScan:
+        """Validate the whole channel log for an enable, in bounded chunks.
+
+        Accepted only for a log whose user messages replay as a clean sequence
+        from 1 (an empty or bot-only channel enables fresh); a log that only
+        breaks the author lock is accepted with the lock frozen at its current
+        count, and anything else is refused (deleting nothing). The read is
+        streamed in ``enable_chunk_pages``-page chunks, so a long channel is
+        validated without materializing its log and the admin can be shown the
+        wait (*progress* is called after every chunk that leaves more to read).
+        A read that fails refuses the enable: a partial log proves nothing, and
+        no later fold can repair a checkpoint derived from one.
         """
-        page_cap = self.tuning.enable_page_cap
-        records, truncated, failed = await self._read_history(
-            channel, after=None, page_cap=page_cap
-        )
-        if failed:
-            # The read died mid-page, so the log is unknown past the last
-            # record read: the clean prefix it left is not the whole sequence
-            # (the channel may hold counts above it), and the tail fold the
-            # caller runs cannot repair the short checkpoint when its own read
-            # fails too. Refuse and let the admin retry.
-            return self._takeover_unreadable(channel)
-        user_records = [r for r in records if not (r.is_bot or r.webhook_id is not None)]
-        if not user_records:
-            if truncated:
-                # The read was cut off at the cap, so the log is unknown, not
-                # empty: recording an empty checkpoint here (current=0 with no
-                # last_message_id) is unrecoverable -- no fold can anchor on it
-                # and the sweep skips a channel at count 0 -- so every real
-                # count would be deleted as a gap jump. Refuse and let the
-                # admin retry.
-                return self._takeover_unreadable(channel)
-            # Empty channel (or bot messages only, fully read): enables fresh.
-            return self._new_state(), None, [], False
-        clean = rebuild(records)
-        permissive = rebuild(records, allow_same_before=None)
-        if not clean.violations or not permissive.violations:
-            # The log is a clean sequence from 1, possibly only once the
-            # author lock is dropped (a lenient-bot channel with same-author
-            # history): keep those increments and enforce alternation from
-            # the enable point (idempotent - the frozen limit makes the
-            # stored ledger re-derive identically forever).
-            ledger = clean.ledger if not clean.violations else permissive.ledger
-            auto_threshold = bool(clean.violations)
-            state = self._state_from_ledger(
-                self._new_state(), ledger, last_message_id=records[-1].message_id
+        validator = LogValidator()
+        after: Optional[int] = None
+        while True:
+            records, truncated, failed = await self._read_history(
+                channel, after=after, page_cap=self.tuning.enable_chunk_pages
             )
-            if self._store_mode():
-                # the takeover snapshot is the Config-era view: string keys
-                # (a one-shot read; the sync in _save_state handles either)
-                state["ledger"] = {str(n): mid for n, mid in state["ledger"].items()}
-            if auto_threshold:
-                state["allow_same_before"] = ledger.current
-            if not truncated:
-                # The scan read the whole log, so the sections covering it are
-                # freshly derived; a truncated scan proves nothing above its
-                # cap, so it records no freshness.
-                self._mark_sections_verified(state, ledger.current)
-            return state, None, [], auto_threshold
+            for record in records:
+                validator.ingest(record)
+            if failed:
+                return EnableScan(ok=False, reason=self._unreadable_reason(channel))
+            if not records or not truncated:
+                break
+            after = records[-1].message_id
+            if progress is not None:
+                await progress(validator.records)
+        if not validator.accepted:
+            return EnableScan(
+                ok=False,
+                reason=self._broken_log_reason(channel),
+                violations=validator.violations,
+            )
+        return EnableScan(
+            ok=True,
+            ledger=validator.ledger,
+            tip=validator.tip,
+            auto_threshold=validator.auto_threshold,
+        )
+
+    def _enable_state(self, scan: EnableScan, tip: Optional[int] = None) -> dict[str, Any]:
+        """The checkpoint an accepted scan enables (Config-era string keys)."""
+        if tip is None:
+            tip = scan.tip
+        ledger = scan.ledger
+        state = self._state_from_ledger(self._new_state(), ledger, last_message_id=tip)
+        if self._store_mode():
+            state["ledger"] = {str(n): mid for n, mid in state["ledger"].items()}
+        if scan.auto_threshold:
+            state["allow_same_before"] = ledger.current
+        # The scan read the whole log, so every section covering it is freshly
+        # derived; the sweep need not re-read it within the freshness window.
+        self._mark_sections_verified(state, ledger.current)
+        return state
+
+    @staticmethod
+    def _unreadable_reason(channel: discord.TextChannel) -> str:
+        """The refusal for a validation whose read cannot be trusted."""
         return (
-            None,
-            (
-                f"Counting is not enabled in {channel.mention}: the channel log is not a "
-                "clean count sequence from 1 (non-counting messages, or the first counts "
-                "are missing). Nothing was deleted. Clear the non-counting messages, or "
-                "enable counting in an empty channel, then run this command again."
-            ),
-            permissive.violations,
-            False,
+            f"Counting is not enabled in {channel.mention}: the channel log "
+            "could not be fully read, so it cannot be validated. Nothing was "
+            "changed; run this command again."
         )
 
     @staticmethod
-    def _violation_reason(verdict: Verdict) -> str:
-        if verdict.kind == NOT_A_COUNT:
-            return "not a count"
-        if verdict.kind == GAP_JUMP:
-            return f"skips the sequence (next expected {verdict.expected})"
-        if verdict.kind == DUPLICATE:
-            return "already counted"
-        if verdict.kind == WRONG_NUMBER:
-            return "wrong number"
-        if verdict.kind == SAME_AUTHOR:
-            return "same author as the previous count"
-        if verdict.kind == EXTRA_COMPONENTS:
-            return "carries extra content"
-        return verdict.kind
+    def _broken_log_reason(channel: discord.TextChannel) -> str:
+        """The refusal for a log that is not a clean count sequence from 1."""
+        return (
+            f"Counting is not enabled in {channel.mention}: the channel log is not a "
+            "clean count sequence from 1 (non-counting messages, or the first counts "
+            "are missing). Nothing was deleted. Clear the non-counting messages, or "
+            "enable counting in an empty channel, then run this command again."
+        )
 
     @staticmethod
-    def _takeover_refusal_text(
+    def _enable_refusal_text(
         channel: discord.TextChannel,
         reason: str,
-        violations: list[tuple[Record, Verdict]],
+        violations: Sequence[tuple[Record, Verdict]],
     ) -> str:
         """The refusal reply: reason plus a breakdown by rule with jump links.
 
         Message text is never echoed; only a plain-integer content shows its
-        number.
+        number. *violations* may be a bounded sample with the full tally
+        (:class:`countegrity.enable.ViolationSample`), which is what the
+        whole-log validation hands over.
         """
         if not violations:
             return reason
-        counts = Counter(verdict.kind for _record, verdict in violations)
+        counts = getattr(violations, "counts", None)
+        if counts is None:
+            counts = Counter(verdict.kind for _record, verdict in violations)
+        total = getattr(violations, "total", len(violations))
         parts = []
         for kind, (singular, plural) in _VIOLATION_GROUPS.items():
             number = counts.get(kind, 0)
             if number:
                 parts.append(f"{number} {singular if number == 1 else plural}")
-        noun = "message" if len(violations) == 1 else "messages"
-        lines = [reason, f"Found {len(violations)} rule-breaking {noun}: {', '.join(parts)}."]
-        cap = 8
-        for record, verdict in violations[:cap]:
+        noun = "message" if total == 1 else "messages"
+        lines = [reason, f"Found {total} rule-breaking {noun}: {', '.join(parts)}."]
+        for record, verdict in violations:
             line = f"- <{Countegrity._jump_link(channel, record.message_id)}>"
             count = parse_count(record.content or "")
             if count is not None:
                 line += f" {inline(_format_number(count))}"
-            line += f": {Countegrity._violation_reason(verdict)}"
+            line += f": {violation_reason(verdict)}"
             lines.append(line)
-        if len(violations) > cap:
+        if total > len(violations):
             lines.append(
-                f"... and {len(violations) - cap} more rule-breaking messages in the channel log."
+                f"... and {total - len(violations)} more rule-breaking messages in the channel log."
             )
         return "\n".join(lines)
 

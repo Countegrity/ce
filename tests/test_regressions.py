@@ -16,10 +16,11 @@ is the bug report. The numbers match the audit findings.
    and a fold cancelled before its save leaving the divergence persistent
    (2b -- ``_schedule_catch_up`` cancels the in-flight catch-up on every new
    message, so this is routine).
-3. Enabling on a log longer than the takeover scan cap deletes rule-breaking
-   messages in the unvalidated tail instead of refusing (``_takeover_state``
-   discards its truncation flag and ``count_setchannel`` folds the tail with
-   ``_fold_tail``, which deletes violations on sight).
+3. Enabling validated only the first ``enable_page_cap`` pages and folded the
+   unvalidated tail read-only, so a rule-breaking message above the cap was
+   enabled over silently (``_takeover_state`` discarded its truncation flag and
+   ``count_setchannel`` folded the tail with ``_fold_tail``). Enabling now
+   validates the whole log and refuses in that case, deleting nothing.
 4. A runtime loss of the Message Content intent (only checked at enable) turns
    every count into empty content, so the live handler deletes the channel.
 5. The deletion of a pending repair notice's own message reaches
@@ -77,7 +78,7 @@ def _clean_log(upto, *, base=1_000_000):
     return [rec(base + n, str(n), 100 + (n % 2)) for n in range(1, upto + 1)]
 
 
-async def _takeover(cog, channel, log):
+async def _enable(cog, channel, log):
     """Enable *channel* over *log*, exactly as ``[p]count setchannel`` does."""
     _real_history_channel(channel, log)
     channel.fetch_message = AsyncMock(return_value=None)
@@ -139,7 +140,7 @@ async def test_live_count_arriving_inside_a_fold_is_not_a_gap_jump(config_fr):
     _real_history_channel(channel, log)
     async with cog_with(config_fr) as cog:
         assert cog._store_mode()
-        await _takeover(cog, channel, log)
+        await _enable(cog, channel, log)
         assert (await cog._get_state(channel))["current"] == 20
 
         # counts posted while the bot was down (21-23): in the log, not yet in
@@ -194,7 +195,7 @@ async def test_cancelled_fold_does_not_delete_the_next_count(config_fr):
     _real_history_channel(channel, log)
     async with cog_with(config_fr) as cog:
         assert cog._store_mode()
-        await _takeover(cog, channel, log)
+        await _enable(cog, channel, log)
 
         log += [rec(1_000_000 + n, str(n), 100 + (n % 2)) for n in (21, 22)]
         _real_history_channel(channel, log)
@@ -243,33 +244,37 @@ async def test_cancelled_fold_does_not_delete_the_next_count(config_fr):
 
 
 # --------------------------------------------------------------------------- #
-# 3. enabling on a log longer than the takeover scan cap
+# 3. enabling validates the whole log
 # --------------------------------------------------------------------------- #
 
 
-async def test_enable_over_a_truncated_scan_does_not_delete_tail_messages(config_fr):
-    """Enabling validates at most ``enable_page_cap`` pages, is documented to
-    refuse a log that is not a clean sequence from 1, and to delete nothing.
-    The unvalidated tail is instead folded in with the catch-up path, which
-    deletes violations on sight."""
+async def test_enable_over_a_long_log_does_not_delete_tail_messages(config_fr):
+    """Enabling validates the *whole* log and is documented to refuse a log
+    that is not a clean sequence from 1, deleting nothing. The old enable
+    validated at most ``enable_page_cap`` pages and folded the rest read-only,
+    so a rule-breaking message above the cap was enabled over silently (the
+    tail's violations were left to the sweep's deletion gate)."""
     log = _clean_log(100)
-    # beyond the one-page scan cap: a duplicate and chatter (both deletable by
-    # the fold) plus the channel's real next count
+    # beyond the old one-page scan cap: a duplicate and chatter (the tail the
+    # old enable never validated) plus a later count
     log.append(rec(1_000_101, "50", 100))
     log.append(rec(1_000_102, "hello", 101))
     log.append(rec(1_000_103, "101", 101))
     channel, _guild = make_channel()
 
-    tuning = Tuning(enable_page_cap=1, catch_up_page_cap=1)
+    tuning = Tuning(enable_page_cap=1, enable_chunk_pages=1)
     async with cog_with(config_fr, tuning=tuning) as cog:
-        await _takeover(cog, channel, log)
-        # the scan stopped at its cap, so the tail was never validated
-        assert (await cog._get_state(channel))["current"] == 101
+        await _enable(cog, channel, log)
 
+        state = await cog._get_state(channel)
+        assert state is None, (
+            "the log duplicates count 50 and holds chatter past the old scan "
+            "cap, so it is not a clean count sequence from 1; the enable "
+            f"accepted it at count {state and state['current']} anyway"
+        )
         assert channel.delete_messages.await_count == 0, (
-            "enabling on a log longer than the scan cap folded the unvalidated "
-            "tail and bulk-deleted its rule-breaking messages, but enabling is "
-            "documented to refuse such a log and delete nothing"
+            "enabling on a log it must refuse bulk-deleted the log's "
+            "rule-breaking messages, but enabling is documented to delete nothing"
         )
 
 
