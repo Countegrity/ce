@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -118,6 +118,10 @@ class LogValidator:
     derivations (the ``setchannel`` invocation itself, which sits in the target
     channel's history and is not a count); its position still advances the
     read tip so a later catch-up does not replay it as a violation.
+    *exclude_predicate* extends that exclusion to records recognized as earlier
+    invocations of the same command (a refused attempt's message stays in the
+    log, and a retry must not treat it as a non-count); excluded records still
+    advance the tip.
     """
 
     def __init__(
@@ -125,6 +129,7 @@ class LogValidator:
         *,
         allow_same_before: Optional[int] = 0,
         exclude_message_id: Optional[int] = None,
+        exclude_predicate: Optional[Callable[[Record], bool]] = None,
     ) -> None:
         self.strict = Ledger(allow_same_before=allow_same_before)
         self.permissive = Ledger(allow_same_before=None)
@@ -133,13 +138,22 @@ class LogValidator:
         self.tip: Optional[int] = None  # the newest record read
         self._strict_clean = True
         self._exclude_message_id = exclude_message_id
+        self._exclude_predicate = exclude_predicate
+
+    def _excluded(self, record: Record) -> bool:
+        if record.message_id == self._exclude_message_id:
+            return True
+        predicate = self._exclude_predicate
+        return predicate is not None and bool(predicate(record))
 
     def ingest(self, record: Record) -> None:
         """Feed one record, in log order."""
         self.records += 1
+        if record.is_system:
+            return  # Discord system message: not a user record, never the tip
         self.tip = record.message_id
-        if record.message_id == self._exclude_message_id:
-            return  # the invoking command message: read, but never a count
+        if self._excluded(record):
+            return  # an invoking command message: read, but never a count
         if not record.is_countable:
             return  # never a count (rule 1): skip the derivations entirely
         if self.strict.ingest(record).is_violation:
@@ -259,7 +273,11 @@ def replay_events(
     for event in events:
         if event.kind == MESSAGE:
             record = event.record
-            if record is None or (tip is not None and record.message_id <= tip):
+            if (
+                record is None
+                or record.is_system
+                or (tip is not None and record.message_id <= tip)
+            ):
                 continue
             verdict = ledger.ingest(record)
             if verdict.is_violation:

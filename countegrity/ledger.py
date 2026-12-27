@@ -117,7 +117,7 @@ ACCEPTED = "accepted"  # a valid count that advanced the sequence
 DUPLICATE = "duplicate"  # a number that was already counted
 EXTRA_COMPONENTS = "extra_components"  # right number/author, but carries extras
 GAP_JUMP = "gap_jump"  # number jumps over the expected one (missed counts)
-IGNORED = "ignored"  # bot or webhook message: never processed
+IGNORED = "ignored"  # bot, webhook or system message: never processed
 NOT_A_COUNT = "not_a_count"  # content is not a strict positive integer
 SAME_AUTHOR = "same_author"  # same user as the last accepted count
 WRONG_NUMBER = "wrong_number"  # a number at or below current, never counted
@@ -170,11 +170,12 @@ class Record:
     has_extra_components: bool = False
     created_at: Optional[datetime] = None
     pinned: bool = False
+    is_system: bool = False
 
     @property
     def is_countable(self) -> bool:
-        """True for a user message; bots and webhooks never count (rule 1)."""
-        return not self.is_bot and self.webhook_id is None
+        """True for a user message; bots, webhooks and system messages never count."""
+        return not self.is_bot and self.webhook_id is None and not self.is_system
 
 
 @dataclass(frozen=True)
@@ -244,7 +245,7 @@ class Ledger:
         Does not handle deletions or re-orders: callers feed records in
         chronological order; ``rebuild`` does that from a whole log.
         """
-        if not record.is_countable:
+        if record.is_system or not record.is_countable:
             return Verdict(IGNORED)
 
         number = parse_count(record.content)

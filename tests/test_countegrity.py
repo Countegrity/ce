@@ -1014,7 +1014,7 @@ async def test_sweep_replaces_a_notice_whose_anchor_is_gone(cc):
     assert state["notice"]["missing_number"] == 3
     assert state["notice"]["known_good_message_id"] == 20
     assert state["notice"]["message_id"] == notice.id
-    assert await cog._fetch_or_none(channel, 20) is not None  # confirmable anchor
+    assert (await cog._fetch_message(channel, 20)).found  # confirmable anchor
 
 
 async def enable_scan(cog, channel):

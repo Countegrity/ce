@@ -231,7 +231,7 @@ async def test_live_notice_with_a_gone_anchor_is_repairable(store_cc):
     notice = state["notice"]
     repairable = notice is None or (
         notice["known_good"] == 0
-        or await cog._fetch_or_none(channel, notice.get("known_good_message_id")) is not None
+        or (await cog._fetch_message(channel, notice.get("known_good_message_id"))).found
     )
     assert repairable, (
         f"the live delete of count 18 raised a notice advertising count "

@@ -26,12 +26,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import io
 import logging
+import re
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
@@ -91,6 +94,33 @@ log = logging.getLogger("red.countegrity.countegrity")
 # Arbitrary but fixed: keeps this cog's Config namespace separate.
 CONF_IDENTIFIER = 1040432927
 _WIPE_CUSTOM_ID = "countegrity:wipe"
+_REPAIR_PROOF_ATTEMPTS = 3
+
+
+class _FetchState(Enum):
+    FOUND = "found"
+    GONE = "gone"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True)
+class _FetchResult:
+    """Outcome of a message fetch; ``UNAVAILABLE`` is not absence."""
+
+    state: _FetchState
+    message: Optional[discord.Message] = None
+
+    @property
+    def found(self) -> bool:
+        return self.state is _FetchState.FOUND
+
+    @property
+    def gone(self) -> bool:
+        return self.state is _FetchState.GONE
+
+    @property
+    def unavailable(self) -> bool:
+        return self.state is _FetchState.UNAVAILABLE
 
 
 @dataclass(frozen=True)
@@ -134,6 +164,58 @@ def _as_int(value: Any, default: Optional[int] = 0) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _invocation_prefix_from_content(content: Any) -> Optional[str]:
+    """The prefix of a ``count setchannel`` invocation message, or ``None``."""
+    if not isinstance(content, str):
+        return None
+    text = content.strip()
+    for match in re.finditer(r"(?i)count\s+setchannel(?=\s|$)", text):
+        prefix = text[: match.start()]
+        if prefix:
+            return prefix
+    return None
+
+
+def _is_setchannel_invocation(content: Any, prefixes: Sequence[str]) -> bool:
+    """True when *content* is a prefixed ``count setchannel`` invocation."""
+    if not isinstance(content, str):
+        return False
+    text = content.strip()
+    if not text:
+        return False
+    for prefix in prefixes:
+        if not prefix or not text.startswith(prefix):
+            continue
+        tokens = text[len(prefix) :].split()
+        if (
+            len(tokens) >= 2
+            and tokens[0].lower() == "count"
+            and tokens[1].lower() == "setchannel"
+        ):
+            return True
+    return False
+
+
+def _is_system_message(message: Any) -> bool:
+    """True for a Discord system message (pins, joins, renames, ...).
+
+    Mocks or objects without a usable ``type`` read as user messages; replies
+    are user messages, not system ones.
+    """
+    message_type = getattr(message, "type", None)
+    if not isinstance(message_type, discord.MessageType):
+        return False
+    is_system = getattr(message, "is_system", None)
+    if callable(is_system):
+        try:
+            result = is_system()
+        except Exception:
+            result = None
+        if isinstance(result, bool):
+            return result
+    return message_type not in (discord.MessageType.default, discord.MessageType.reply)
 
 
 class WipeConfirmationView(discord.ui.View):
@@ -391,6 +473,8 @@ class Countegrity(commands.Cog):
         repair (or until the debounced repair notice is posted for a breach
         still queued), because the freeze is what keeps the notice -- its only
         explanation and its repair button -- the channel's most recent message.
+        A queued breach keeps its marker until the notice is saved (or the
+        breach is dropped), so the freeze never opens during the proof reads.
         """
         return state.get("notice") is not None or channel.id in self._repair_args
 
@@ -461,6 +545,7 @@ class Countegrity(commands.Cog):
             ),
             created_at=getattr(message, "created_at", None),
             pinned=bool(getattr(message, "pinned", False)),
+            is_system=_is_system_message(message),
         )
 
     def _ledger_from_state(
@@ -539,17 +624,17 @@ class Countegrity(commands.Cog):
         if tip_number is None:
             return False
         tip_mid = store.entries[tip_number]
-        tip_message = await self._fetch_or_none(channel, tip_mid)
-        if tip_message is None or store.entries.get(tip_number) != tip_mid:
-            # the tip's message is gone, or its row was trimmed away mid-flight:
-            # the run past the checkpoint is not provable, so the durable
-            # checkpoint stays the base and the log re-derives the rest
+        fetched = await self._fetch_message(channel, tip_mid)
+        if not fetched.found or store.entries.get(tip_number) != tip_mid:
+            # the tip's message is gone or unreadable, or its row was trimmed
+            # away mid-flight: the run past the checkpoint is not provable, so
+            # the durable checkpoint stays the base and the log re-derives the rest
             return False
         if not run_is_dense(store.mask, ledger.current + 1, tip_number):
             return False
         ledger.current = tip_number
         ledger._mask = store.mask
-        ledger.last_author = self._record_from_message(tip_message).author_id
+        ledger.last_author = self._record_from_message(fetched.message).author_id
         return True
 
     async def _live_ledger(
@@ -685,34 +770,86 @@ class Countegrity(commands.Cog):
     ) -> bool:
         """Persist *new_state* unless live traffic moved the checkpoint first.
 
-        (Merge guard for the lock-free scans and catch-ups.) On refusal the
-        store cache is reverted to the file, so an adopted ledger that
-        mutated the cache without its save winning never strands the
-        checkpoint ahead of the durable state.
+        Merge guard for the folds (the caller holds the channel lock). On
+        refusal the store cache is reverted to the file, so an adopted ledger
+        that mutated the cache without its save winning never strands the
+        checkpoint ahead of the durable state. Lock-free scans use
+        :meth:`_save_merged_if_unchanged`.
+        """
+        return await self._save_if_unchanged_locked(
+            channel, snapshot, lambda _fresh: new_state
+        )
+
+    async def _save_if_unchanged_locked(
+        self,
+        channel: discord.TextChannel,
+        snapshot: dict[str, Any],
+        build: Callable[[dict[str, Any]], Optional[dict[str, Any]]],
+        *,
+        allow_forward: bool = False,
+    ) -> bool:
+        """Merge-and-save under the caller's channel lock.
+
+        *build* receives the fresh state and returns the state to persist, or
+        ``None`` to refuse the write. The checkpoint guard refuses when
+        ``current``/``last_message_id`` moved since *snapshot*. With
+        *allow_forward* a checkpoint that only advanced is accepted (the
+        caller rebases onto it); a backward move, or a same-current change of
+        tip message, is still refused and reverts the store cache to the file.
         """
         current = await self._get_state_fast(channel)
         if current is None:
             return False
-        if (current.get("current"), current.get("last_message_id")) != (
-            snapshot.get("current"),
-            snapshot.get("last_message_id"),
-        ):
+        snap_current = _as_int(snapshot.get("current", 0))
+        fresh_current = _as_int(current.get("current", 0))
+        same_checkpoint = fresh_current == snap_current and current.get(
+            "last_message_id"
+        ) == snapshot.get("last_message_id")
+        if not same_checkpoint and not (allow_forward and fresh_current > snap_current):
             store = self._store_for(channel)
             if store is not None:
                 await store.revert_to_file()
             return False
+        new_state = build(current)
+        if new_state is None:
+            return False
         await self._save_state(channel, new_state)
         return True
 
-    async def _fetch_or_none(
+    async def _save_merged_if_unchanged(
+        self,
+        channel: discord.TextChannel,
+        snapshot: dict[str, Any],
+        build: Callable[[dict[str, Any]], Optional[dict[str, Any]]],
+    ) -> bool:
+        """Take the channel lock for the fresh read, merge and save of a slow
+        lock-free scan.
+
+        *build* rebases the scan's own changes onto the fresh state, so a
+        concurrent non-checkpoint write (a repair notice, the author lock,
+        ...) survives the save. A checkpoint that legitimately advanced mid-read
+        (a live count accepted) is also rebased onto -- the store cache is not
+        reverted, since the fresh rows are the ones being merged over -- while
+        a backward move or a changed tip message is refused.
+        """
+        async with self._lock_for(channel.id):
+            return await self._save_if_unchanged_locked(
+                channel, snapshot, build, allow_forward=True
+            )
+
+    async def _fetch_message(
         self, channel: discord.TextChannel, message_id: int
-    ) -> Optional[discord.Message]:
+    ) -> _FetchResult:
+        """Fetch *message_id* without collapsing absence with failure."""
         try:
-            return await channel.fetch_message(message_id)
+            message = await channel.fetch_message(message_id)
         except discord.NotFound:
-            return None
-        except (discord.Forbidden, discord.HTTPException):
-            return None
+            return _FetchResult(_FetchState.GONE)
+        except (discord.Forbidden, discord.HTTPException, asyncio.TimeoutError):
+            return _FetchResult(_FetchState.UNAVAILABLE)
+        if message is None:  # stubbed fetch: treat an explicit None as absent
+            return _FetchResult(_FetchState.GONE)
+        return _FetchResult(_FetchState.FOUND, message)
 
     async def _deletion_channel(self, channel_id: int) -> Optional[discord.TextChannel]:
         """The counting channel a deletion event applies to, or ``None``.
@@ -746,8 +883,8 @@ class Countegrity(commands.Cog):
         """The author of *message_id*, or ``None`` when it is gone or unknown."""
         if message_id is None:
             return None
-        message = await self._fetch_or_none(channel, message_id)
-        return None if message is None else message.author.id
+        fetched = await self._fetch_message(channel, message_id)
+        return fetched.message.author.id if fetched.found else None
 
     # ------------------------------------------------------------------ #
     # events
@@ -757,6 +894,8 @@ class Countegrity(commands.Cog):
     async def on_message_without_command(self, message: discord.Message) -> None:
         """Live check: evaluate every new message in a counting channel."""
         if message.author.bot:
+            return
+        if _is_system_message(message):
             return
         channel = message.channel
         guild = getattr(channel, "guild", None)
@@ -785,6 +924,9 @@ class Countegrity(commands.Cog):
     async def _handle_message(self, message: discord.Message) -> None:
         """Process one message under the channel lock (the testable core)."""
         channel = message.channel  # type: ignore[attr-defined]  # TextChannel by caller
+        record = self._record_from_message(message)
+        if record.is_system:
+            return  # Discord system message: never a count, never deleted
         if self._stand_down(channel, "enforce counting"):
             return
         state = await self._get_state_fast(channel)
@@ -799,7 +941,6 @@ class Countegrity(commands.Cog):
         if ledger is None:
             log.warning("ignoring message in %s: stored checkpoint is unreadable", channel.id)
             return
-        record = self._record_from_message(message)
         number = parse_count(record.content)
         if self._already_recorded(ledger, record, number):
             # this exact message is already recorded at its number (a fold
@@ -948,13 +1089,19 @@ class Countegrity(commands.Cog):
             if notice is not None and notice.get("offender_message_id") == payload.message_id:
                 # The noticed message was edited again: restored to a valid
                 # state resolves the breach, anything else keeps the notice.
-                if await self._try_heal_edit_notice(channel, state, payload.message_id):
+                healed = await self._try_heal_edit_notice(channel, state, payload.message_id)
+                if healed:
                     await self._save_state(channel, state)
                     return
+                if healed is None:
+                    return  # unreadable: cannot prove restored or broken, retry later
                 # A still-broken edit at the tip is auto-enforced (the count
                 # rolls back), which also resolves the stale notice.
                 if notice.get("missing_number") == tip:
-                    message = await self._fetch_or_none(channel, payload.message_id)
+                    fetched = await self._fetch_message(channel, payload.message_id)
+                    if fetched.unavailable:
+                        return  # cannot prove the offender or its author; retry later
+                    message = fetched.message if fetched.found else None
                     if message is not None:
                         await self._delete_message(message)
                     await self._drop_deleted_tip(channel, state, int(notice["missing_number"]))
@@ -976,9 +1123,12 @@ class Countegrity(commands.Cog):
             number = self._number_of(state, payload.message_id)
             if number is None:
                 return
-            message = await self._fetch_or_none(channel, payload.message_id)
-            if message is None:
+            fetched = await self._fetch_message(channel, payload.message_id)
+            if fetched.unavailable:
+                return  # cannot tell edited from deleted; the sweep retries
+            if fetched.gone:
                 return  # deleted; the delete handler owns it
+            message = fetched.message
             record = self._record_from_message(message)
             if self._is_count_record(record, number):
                 return  # still the same count, nothing else attached
@@ -1238,6 +1388,7 @@ class Countegrity(commands.Cog):
         records, truncated, _ = await self._read_history(
             channel, after=snapshot["last_message_id"], page_cap=page_cap, before_id=before_id
         )
+        records = [record for record in records if not record.is_system]
         if not records:
             if healed:
                 await self._save_state_if_unchanged(channel, snapshot, snapshot)
@@ -1369,6 +1520,7 @@ class Countegrity(commands.Cog):
         records, truncated, _ = await self._read_history(
             channel, after=mid, page_cap=1, before_id=before_id
         )
+        records = [record for record in records if not record.is_system]
         await self._settle_records(channel, snapshot, ledger, records, enforce=enforce)
         last_message_id = records[-1].message_id if records else mid
         new_state = self._state_from_ledger(snapshot, ledger, last_message_id=last_message_id)
@@ -1723,11 +1875,13 @@ class Countegrity(commands.Cog):
             except ValueError:
                 fresh = False  # an unparseable stamp re-derives, never skips
             if fresh:
-                return await self._advance_audit(channel, state, audit, step, news=None)
+                return await self._advance_audit(channel, state, step)
         last_author = None
         if anchor_mid is not None:
-            anchor = await self._fetch_or_none(channel, anchor_mid)
-            if anchor is None:
+            fetched = await self._fetch_message(channel, anchor_mid)
+            if fetched.unavailable:
+                return False  # cannot prove the anchor: retry next pass, touch nothing
+            if fetched.gone:
                 # The anchor count's message is gone: a hole at or below the
                 # section, which must be repaired before sweeping past it. The
                 # notice may only advertise a last intact count whose message
@@ -1742,7 +1896,7 @@ class Countegrity(commands.Cog):
                     return False  # a partial read proves nothing: retry later
                 await self._raise_notice(channel, **self._breach(state, known_good + 1))
                 return False
-            last_author = anchor.author.id
+            last_author = fetched.message.author.id
         # The top section reads on through the recorded tip (and past it, so
         # the merge can stretch to traffic the drain has not folded yet); a
         # deeper section is scoped to its own span -- its recorded top count
@@ -1757,6 +1911,7 @@ class Countegrity(commands.Cog):
             recorded=entries,
             span_top=entries.get(end),
         )
+        records = [record for record in records if not record.is_system]
         if truncated and not records:
             return False  # a failed or partial read proves nothing: retry later
         # An empty read that was not truncated is conclusive: ``_read_history``
@@ -1796,17 +1951,25 @@ class Countegrity(commands.Cog):
                 # The newest recorded count is unproven: nothing above it
                 # depends on it, so the ledger below stays provable and the
                 # count can simply be written again — no recovery involved.
-                offender_message = await self._edited_message(channel, state, end)
-                news = self._merge_span_state(
+                offender = await self._edited_message(channel, state, end)
+                if offender.unavailable:
+                    return False  # cannot tell edit from deletion: retry next pass
+                offender_message = offender.message if offender.found else None
+                await self._advance_audit(
+                    channel,
                     state,
-                    entries,
-                    ledger,
-                    start,
-                    end,
-                    replace_tip=True,
-                    last_message_id=newest_message_id,
+                    step,
+                    merge=lambda fresh: self._merge_span_state(
+                        fresh,
+                        entries,
+                        ledger,
+                        start,
+                        end,
+                        replace_tip=True,
+                        last_message_id=newest_message_id,
+                        snapshot_current=current,
+                    ),
                 )
-                await self._advance_audit(channel, state, audit, step, news=news)
                 # The edited tip's message no longer backs a ledger entry, so
                 # auto-enforcement deletes it once the rollback is persisted
                 # (the delete event then finds nothing recorded for it).
@@ -1822,57 +1985,81 @@ class Countegrity(commands.Cog):
             # A recorded message that still exists but no longer reads as its
             # number (an edit the cog missed) is reported as such, naming the
             # author so they can undo it instead of jumping to truncation.
-            offender_message = await self._edited_message(channel, state, missing_number)
+            offender = await self._edited_message(channel, state, missing_number)
+            if offender.unavailable:
+                return False  # cannot prove edit vs deletion: retry next pass
+            offender_message = offender.message if offender.found else None
             await self._raise_notice(
                 channel, **self._breach(state, missing_number, edited_message=offender_message)
             )
             return False
         # The section re-derived the recorded ledger: persist it (and the tip
         # fields when this is the newest section) and advance the walk.
-        news = self._merge_span_state(
+        return await self._advance_audit(
+            channel,
             state,
-            entries,
-            ledger,
-            start,
-            end,
-            replace_tip=end == current,
-            last_message_id=newest_message_id if end == current else None,
+            step,
+            merge=lambda fresh: self._merge_span_state(
+                fresh,
+                entries,
+                ledger,
+                start,
+                end,
+                replace_tip=end == current,
+                last_message_id=newest_message_id if end == current else None,
+                snapshot_current=current,
+            ),
         )
-        return await self._advance_audit(channel, state, audit, step, news=news)
 
     async def _advance_audit(
         self,
         channel: discord.TextChannel,
         state: dict[str, Any],
-        audit: dict[str, Any],
         step: SectionStep,
         *,
-        news: Optional[dict[str, Any]],
+        merge: Optional[Callable[[dict[str, Any]], Optional[dict[str, Any]]]] = None,
     ) -> bool:
         """Persist the sweep's walk advanced past *step* — with the section's
-        derived checkpoint when *news* is given (a verification), or alone
+        derived checkpoint when *merge* is given (a verification), or alone
         (a skip of a still-fresh section). Returns False once the rotation
-        completed or nothing could be written, so the caller stops the pass.
+        completed, or nothing could be written, so the caller stops the pass.
 
         The walk must survive restarts, so both the walk position and the
-        per-section freshness stamps live in the channel state; the merge
-        guard keeps a concurrent checkpoint move from being overwritten.
-        A section's freshness stamp is renewed only by a real verification
-        (*news* given); a skip advances the walk without touching it, so the
-        daily window is always measured from the last actual re-derivation.
+        per-section freshness stamps live in the channel state. The fresh
+        read, merge and save run under the channel lock: *merge* rebases the
+        sweep's own changes onto the fresh state, so concurrent non-checkpoint
+        writes (notice, allow_same_before, ...) survive, and a fresh repair
+        notice makes the sweep refuse the save rather than stamp over the
+        freeze. A checkpoint that only advanced mid-read (a live count) is
+        likewise rebased onto; a backward move is refused. A section's
+        freshness stamp is renewed only by a real verification (*merge* given);
+        a skip advances the walk without touching it, so the daily window is
+        always measured from the last actual re-derivation.
         """
-        out = dict(news) if news is not None else dict(state)
-        audit_out = dict(audit)
-        if news is not None:
-            sections = dict(audit_out.get("sections") or {})
-            sections[str((step.start - 1) // self.tuning.audit_section_size)] = _now_iso()
-            audit_out["sections"] = sections
-        audit_out["next_top"] = step.next_top
-        out["audit"] = audit_out
-        if step.completes_rotation:
-            out["last_full_scan"] = _now_iso()
-        await self._save_state_if_unchanged(channel, state, out)
-        return not step.completes_rotation
+
+        def build(fresh: dict[str, Any]) -> Optional[dict[str, Any]]:
+            if self._frozen(channel, fresh):
+                return None  # a repair notice raised mid-read: never stamp over it
+            if merge is not None:
+                out = merge(fresh)
+                if out is None:
+                    return None  # the section can no longer be proven
+            else:
+                out = dict(fresh)
+            base_audit = fresh.get("audit") or {}
+            audit_out = dict(base_audit)
+            if merge is not None:
+                sections = dict(base_audit.get("sections") or {})
+                sections[str((step.start - 1) // self.tuning.audit_section_size)] = _now_iso()
+                audit_out["sections"] = sections
+            audit_out["next_top"] = step.next_top
+            out["audit"] = audit_out
+            if step.completes_rotation:
+                out["last_full_scan"] = _now_iso()
+            return out
+
+        saved = await self._save_merged_if_unchanged(channel, state, build)
+        return saved and not step.completes_rotation
 
     def _merge_span_state(
         self,
@@ -1884,9 +2071,18 @@ class Countegrity(commands.Cog):
         *,
         replace_tip: bool,
         last_message_id: Optional[int],
-    ) -> dict[str, Any]:
-        """A copy of *state* with the section's span replaced by the derived
-        ledger's, plus (for the tip span) its count and author.
+        snapshot_current: int,
+    ) -> Optional[dict[str, Any]]:
+        """Rebase *state*'s section *[start..end]* onto the derived *ledger*,
+        preserving concurrent live traffic.
+
+        *entries* is the pre-read snapshot's ledger. The fresh state must still
+        cover it: a backward checkpoint move, an unproven fresh checkpoint, or
+        any change to the verified span's rows refuses the merge (``None``), so
+        a section that can no longer be proven is never stamped. Rows the live
+        path accepted above the snapshot are kept; the tip fields are replaced
+        from the derivation only when the checkpoint did not advance mid-read
+        (never rolling ``current``/``last_message_id``/rows backwards).
 
         The tip replacement extends to the derived tip: the section's read may
         have folded traffic beyond the recorded ``end`` (accepted by the
@@ -1901,50 +2097,72 @@ class Countegrity(commands.Cog):
         rollback paths) so ``sync`` fingerprints the kept mids and repacks
         when a derivation corrected one.
         """
+        fresh_current = _as_int(state.get("current", 0), 0)
+        if fresh_current < snapshot_current:
+            return None  # checkpoint rolled back mid-read: cannot prove the section
+        if self._checkpoint_unproven(state):
+            return None
+        fresh_entries = self._entries_of(state)
+        for n in range(start, end + 1):
+            if fresh_entries.get(n) != entries.get(n):
+                return None  # the verified span changed mid-read
         out = dict(state)
-        merged: dict[int, int] = dict(entries)
+        merged: dict[int, int] = dict(fresh_entries)
         changed = False
-        span_end = max(end, ledger.current) if replace_tip else end
-        for n in range(start, span_end + 1):
+        for n in range(start, end + 1):
             mid = ledger.entries.get(n)
             if mid == entries.get(n):
                 continue  # re-derived the recorded row unchanged
-            changed = True
             if mid is None:
+                if fresh_current > snapshot_current and n in fresh_entries:
+                    return None  # never drop a row the live checkpoint covers
                 merged.pop(n, None)
             else:
                 merged[n] = mid
+            changed = True
+        if replace_tip and fresh_current == snapshot_current:
+            span_end = max(end, ledger.current)
+            for n in range(end + 1, span_end + 1):
+                mid = ledger.entries.get(n)
+                if mid == entries.get(n):
+                    continue
+                changed = True
+                if mid is None:
+                    merged.pop(n, None)
+                else:
+                    merged[n] = mid
+            out["current"] = ledger.current
+            out["last_author"] = ledger.last_author
+            if last_message_id is not None:
+                out["last_message_id"] = last_message_id
         if self._store_mode():
             if changed:
                 out["ledger"] = self._string_keys(merged)
                 out.pop("_mask", None)
             else:
                 # the section re-derived exactly the recorded rows: the store
-                # already holds them, so there is nothing to sync
+                # already holds them (plus any live rows), so there is nothing
+                # to sync
                 out.pop("ledger", None)
                 out.pop("_mask", None)
         else:
             out["ledger"] = self._string_keys(merged)
-        if replace_tip:
-            out["current"] = ledger.current
-            out["last_author"] = ledger.last_author
-            if last_message_id is not None:
-                out["last_message_id"] = last_message_id
         return out
 
     async def _edited_message(
         self, channel: discord.TextChannel, state: dict[str, Any], number: int
-    ) -> Optional[discord.Message]:
+    ) -> _FetchResult:
         """The count *number*'s recorded message, when it still exists.
 
         Its existence is what tells an edit away from a deletion: a breach whose
         message can still be fetched was edited until it no longer reads as its
-        count, which the repair notices name so the author can undo it.
+        count, which the repair notices name so the author can undo it. An
+        unavailable fetch proves neither.
         """
         message_id = self._entries_of(state).get(number)
         if message_id is None:
-            return None
-        return await self._fetch_or_none(channel, message_id)
+            return _FetchResult(_FetchState.GONE)
+        return await self._fetch_message(channel, message_id)
 
     async def _proven_anchor_below(
         self, channel: discord.TextChannel, state: dict[str, Any], missing_number: int
@@ -1966,8 +2184,12 @@ class Countegrity(commands.Cog):
         if known_good <= 0:
             return 0
         mid = self._entries_of(state).get(known_good)
-        if mid is not None and await self._fetch_or_none(channel, mid) is not None:
-            return known_good
+        if mid is not None:
+            fetched = await self._fetch_message(channel, mid)
+            if fetched.unavailable:
+                return None  # unprovable: never guess a lower anchor
+            if fetched.found:
+                return known_good
         return await self._last_intact_below(
             channel, state, missing_number, read_pages=self.tuning.audit_read_pages
         )
@@ -2158,7 +2380,11 @@ class Countegrity(commands.Cog):
     @staticmethod
     def _is_count_record(record: Record, number: int) -> bool:
         """True if *record* still reads as count *number* (same token, no extras)."""
-        return record.content == str(number) and not record.has_extra_components
+        return (
+            not record.is_system
+            and record.content == str(number)
+            and not record.has_extra_components
+        )
 
     async def _drop_deleted_tip(
         self, channel: discord.TextChannel, state: dict[str, Any], number: int
@@ -2254,7 +2480,7 @@ class Countegrity(commands.Cog):
 
     async def _prove_breach_anchor(
         self, channel: discord.TextChannel, breach: dict[str, Any]
-    ) -> dict[str, Any]:
+    ) -> Optional[dict[str, Any]]:
         """A breach whose advertised "last intact count" is proven against the log.
 
         A live breach names ``number - 1`` from the ledger alone, but the count
@@ -2267,57 +2493,109 @@ class Countegrity(commands.Cog):
         deletion it really is; a consecutive run of deleted counts leaves no
         recorded message to resume from, so only the log can say where the
         channel can safely continue.
+
+        Returns ``None`` when a transient fetch or partial read leaves the
+        anchor unproven: the caller must retry, never post a notice on an
+        anchor it could not prove.
         """
         missing_number = _as_int(breach.get("missing_number"), None)
         if missing_number is None or missing_number <= 1:
             return breach
         state = await self._get_state_fast(channel)
         if state is None:
-            return breach
+            return None
         known_good = await self._proven_anchor_below(channel, state, missing_number)
-        if known_good is None or known_good >= missing_number - 1:
-            # a partial read proves nothing, and an intact anchor needs no
-            # adjustment: keep the breach as the caller described it
-            return breach
+        if known_good is None:
+            return None  # unprovable: retry rather than fabricate a lower anchor
+        if known_good >= missing_number - 1:
+            return breach  # the named anchor itself is proven intact
         return self._breach(state, known_good + 1)
 
     async def _run_repair_notice(self, channel: discord.TextChannel) -> None:
+        # The queued marker stays in ``_repair_args`` for the whole proof and
+        # commit: popping it early opens the freeze while the HTTP reads run
+        # and lets a live count slip over the hole.
         task = asyncio.current_task()
+        keep_freeze = False
         try:
-            await asyncio.sleep(self.tuning.repair_notice_debounce_seconds)
-            breach = self._repair_args.pop(channel.id, None)
-            if breach is None:
+            for attempt in range(_REPAIR_PROOF_ATTEMPTS):
+                await asyncio.sleep(self.tuning.repair_notice_debounce_seconds)
+                breach = self._repair_args.get(channel.id)
+                if breach is None:
+                    return
+                holds = await self._breach_still_holds(channel, breach)
+                if holds is False:
+                    return  # healed: no notice will be posted
+                proved = None if holds is None else await self._prove_breach_anchor(channel, breach)
+                if proved is None:
+                    # Unprovable (transient fetch or partial read): keep the
+                    # breach queued and retry; after the cap drop it and let the
+                    # sweep retry so the channel is not frozen forever.
+                    if attempt + 1 < _REPAIR_PROOF_ATTEMPTS:
+                        continue
+                    return
+                retry = False
+                async with self._lock_for(channel.id):
+                    state = await self._get_state(channel)
+                    if state is None:
+                        return
+                    # State may have moved while the proof reads ran: re-check
+                    # the breach against the fresh ledger before committing.
+                    holds = await self._breach_still_holds(channel, breach, state=state)
+                    if holds is False:
+                        return
+                    if holds is None or not self._anchor_matches_state(state, proved):
+                        retry = True
+                    else:
+                        await self._raise_notice(channel, **proved)
+                        return
+                if retry and attempt + 1 < _REPAIR_PROOF_ATTEMPTS:
+                    continue
                 return
-            if not await self._breach_still_holds(channel, breach):
-                return
-            breach = await self._prove_breach_anchor(channel, breach)
-            async with self._lock_for(channel.id):
-                await self._raise_notice(channel, **breach)
         except asyncio.CancelledError:
-            pass
+            # A replacement task may own the queued breach (and the freeze);
+            # its marker must survive this task's teardown.
+            keep_freeze = True
         except Exception:
             log.exception("repair notice failed for %s", channel.id)
         finally:
+            if not keep_freeze:
+                self._repair_args.pop(channel.id, None)
             self._drop_task_if_ours(self._repair_notices, channel.id, task)
 
-    async def _breach_still_holds(
-        self, channel: discord.TextChannel, breach: dict[str, Any]
-    ) -> bool:
-        """False when a queued breach healed before its notice was posted.
+    def _anchor_matches_state(self, state: Mapping[str, Any], proved: Mapping[str, Any]) -> bool:
+        """True when *proved*'s advertised anchor still matches the fresh ledger."""
+        known_good = _as_int(proved.get("known_good"), 0)
+        if known_good is None or known_good <= 0:
+            return True
+        anchor_id = proved.get("anchor_message_id")
+        return anchor_id is not None and self._entries_of(dict(state)).get(known_good) == anchor_id
 
-        A wipe that resolved the hole drops the missing count from the
-        ledger; a restored edit reads as its count again. Re-checking keeps a
-        stale notice from re-freezing an already repaired channel.
+    async def _breach_still_holds(
+        self,
+        channel: discord.TextChannel,
+        breach: dict[str, Any],
+        *,
+        state: Optional[dict[str, Any]] = None,
+    ) -> Optional[bool]:
+        """Whether a queued breach still holds when its notice would post.
+
+        False when it healed: a wipe resolved the hole or a restored edit
+        reads as its count again. None when an offender fetch is unavailable:
+        the breach is neither proven healed nor proven broken.
         """
-        state = await self._get_state(channel)
+        if state is None:
+            state = await self._get_state(channel)
         if state is None:
             return False
         if int(breach["missing_number"]) not in self._entries_of(state):
             return False
         if breach.get("kind") == "edit":
-            message = await self._fetch_or_none(channel, breach["offender_message_id"])
-            if message is None or self._is_count_record(
-                self._record_from_message(message), int(breach["missing_number"])
+            fetched = await self._fetch_message(channel, breach["offender_message_id"])
+            if fetched.unavailable:
+                return None
+            if fetched.gone or self._is_count_record(
+                self._record_from_message(fetched.message), int(breach["missing_number"])
             ):
                 return False
         return True
@@ -2356,8 +2634,12 @@ class Countegrity(commands.Cog):
                 and existing.get("kind", "delete") == kind
             )
             if same_breach:
-                message = await self._fetch_or_none(channel, existing["message_id"])
-                if message is not None and await self._notice_is_most_recent(channel, message):
+                fetched = await self._fetch_message(channel, existing["message_id"])
+                if fetched.unavailable:
+                    return  # cannot tell whether the notice still stands; retry later
+                if fetched.found and await self._notice_is_most_recent(
+                    channel, fetched.message
+                ):
                     return  # same breach, already announced and at the bottom
             await self._resolve_notice(channel, state)
         if anchor_message_id is not None and anchor_author is None:
@@ -2429,21 +2711,25 @@ class Countegrity(commands.Cog):
 
     async def _try_heal_edit_notice(
         self, channel: discord.TextChannel, state: dict[str, Any], message_id: int
-    ) -> bool:
+    ) -> Optional[bool]:
         """Resolve a pending edit notice if *message_id* now reads as its count again.
 
         Edits to messages back in the log land outside a catch-up window, so
         the noticed message is verified directly; a restore while the bot was
-        offline still clears the notice. *state* is mutated; callers persist.
+        offline still clears the notice. Returns None when the fetch is
+        unavailable: neither restored nor still broken is proven. *state* is
+        mutated; callers persist.
         """
         notice = state.get("notice")
         if notice is None or notice.get("offender_message_id") != message_id:
             return False
-        message = await self._fetch_or_none(channel, message_id)
-        if message is None:
+        fetched = await self._fetch_message(channel, message_id)
+        if fetched.unavailable:
+            return None
+        if not fetched.found:
             return False
         if not self._is_count_record(
-            self._record_from_message(message), int(notice["missing_number"])
+            self._record_from_message(fetched.message), int(notice["missing_number"])
         ):
             return False
         await self._heal_notice(channel, state)
@@ -2469,27 +2755,33 @@ class Countegrity(commands.Cog):
         notice = state.get("notice") or {}
         message_id = notice.get("message_id")
         if message_id:
-            message = await self._fetch_or_none(channel, message_id)
-            if message is not None:
+            fetched = await self._fetch_message(channel, message_id)
+            if fetched.found:  # unavailable: leave the message, clear the state
                 with contextlib.suppress(discord.Forbidden, discord.HTTPException):
-                    await message.delete()
+                    await fetched.message.delete()
             self._notice_views.pop(message_id, None)
         state["notice"] = None
 
     async def _notice_anchor_holds(
         self, channel: discord.TextChannel, notice: dict[str, Any]
-    ) -> bool:
+    ) -> Optional[bool]:
         """True when the notice's "last intact count" still has its message.
 
         A notice that advertises a count whose message is gone is a dead end:
         ``_confirm_wipe`` refuses it, so the freeze can only be lifted by
         re-deriving the log into a notice with a proven anchor. An edit notice
         needs its anchor just as much -- its button offers the same wipe.
+        None when the anchor fetch is unavailable: absence is not proven.
         """
         if int(notice.get("known_good") or 0) <= 0:
             return True  # the wipe's own floor: nothing to prove
         anchor_id = notice.get("known_good_message_id")
-        return anchor_id is not None and await self._fetch_or_none(channel, anchor_id) is not None
+        if anchor_id is None:
+            return False
+        fetched = await self._fetch_message(channel, anchor_id)
+        if fetched.unavailable:
+            return None
+        return fetched.found
 
     async def _ensure_notice_visible(
         self, channel: discord.TextChannel, state: dict[str, Any]
@@ -2508,8 +2800,13 @@ class Countegrity(commands.Cog):
         notice = state.get("notice")
         if notice is None:
             return False
-        message = await self._fetch_or_none(channel, notice["message_id"])
+        fetched = await self._fetch_message(channel, notice["message_id"])
+        if fetched.unavailable:
+            return False  # cannot tell whether the notice is gone; retry next pass
+        message = fetched.message if fetched.found else None
         anchor_holds = await self._notice_anchor_holds(channel, notice)
+        if anchor_holds is None:
+            return False  # anchor unproven (transient): retry next pass
         if (
             message is not None
             and anchor_holds
@@ -2527,7 +2824,10 @@ class Countegrity(commands.Cog):
         }
         if not anchor_holds:
             # the anchor went with it: re-post a notice the admin can confirm
-            breach = await self._prove_breach_anchor(channel, breach)
+            proved = await self._prove_breach_anchor(channel, breach)
+            if proved is None:
+                return False  # cannot prove a replacement anchor; retry next pass
+            breach = proved
         await self._raise_notice(channel, **breach)
         return True
 
@@ -2584,15 +2884,26 @@ class Countegrity(commands.Cog):
             known_good = notice["known_good"]
             anchor_id = notice.get("known_good_message_id")
             anchor_author = notice.get("known_good_author")
-            if known_good > 0 and (
-                anchor_id is None or await self._fetch_or_none(channel, anchor_id) is None
-            ):
-                await interaction.followup.send(
-                    "The anchor count message is gone too, so the last intact count can no "
-                    "longer be proven safely. A fresh scan will raise a new repair notice.",
-                    ephemeral=True,
+            if known_good > 0:
+                fetched = (
+                    _FetchResult(_FetchState.GONE)
+                    if anchor_id is None
+                    else await self._fetch_message(channel, anchor_id)
                 )
-                return
+                if fetched.unavailable:
+                    await interaction.followup.send(
+                        "The anchor count message could not be fetched right now, so nothing "
+                        "was deleted and the repair is still pending. Try the button again.",
+                        ephemeral=True,
+                    )
+                    return
+                if fetched.gone:
+                    await interaction.followup.send(
+                        "The anchor count message is gone too, so the last intact count can no "
+                        "longer be proven safely. A fresh scan will raise a new repair notice.",
+                        ephemeral=True,
+                    )
+                    return
             self._repairing.add(channel.id)
             try:
                 try:
@@ -2679,7 +2990,7 @@ class Countegrity(commands.Cog):
         notice_id = (state.get("notice") or {}).get("message_id")
         stale: list[int] = []
         for record in records:
-            if record.author_id != bot_id or record.pinned:
+            if record.is_system or record.author_id != bot_id or record.pinned:
                 continue
             if record.message_id == notice_id or record.message_id in self._notice_views:
                 continue
@@ -2709,10 +3020,10 @@ class Countegrity(commands.Cog):
             return False
 
     async def _delete_message_id(self, channel: discord.TextChannel, message_id: int) -> bool:
-        message = await self._fetch_or_none(channel, message_id)
-        if message is None:
-            return False
-        return await self._delete_message(message)
+        fetched = await self._fetch_message(channel, message_id)
+        if not fetched.found:
+            return False  # gone or unreadable: nothing to delete
+        return await self._delete_message(fetched.message)
 
     async def _delete_message_ids(self, channel: discord.TextChannel, ids: list[int]) -> None:
         if not ids:
@@ -2792,8 +3103,14 @@ class Countegrity(commands.Cog):
                 await reply.update(validating_progress_text(channel, messages))
 
             gap_marker = self._last_gap_ended_at
+            prefixes = await self._command_prefixes(ctx, channel)
             scan = await self._scan_log(
-                channel, progress=progress, exclude_message_id=ctx.message.id
+                channel,
+                progress=progress,
+                exclude_message_id=getattr(getattr(ctx, "message", None), "id", None),
+                exclude_predicate=lambda record: _is_setchannel_invocation(
+                    getattr(record, "content", None), prefixes
+                ),
             )
             if not scan.ok:
                 await reply.update(enable_refusal_text(channel, scan.reason, scan.violations))
@@ -2830,6 +3147,54 @@ class Countegrity(commands.Cog):
             if self._pending_enables.get(channel.id) is pending:  # never another run's queue
                 self._pending_enables.pop(channel.id, None)
 
+    async def _command_prefixes(
+        self, ctx: commands.Context, channel: discord.TextChannel
+    ) -> list[str]:
+        """Every configured prefix that could invoke a command in *channel*.
+
+        Defensive about mocks: only real strings are kept, and unavailable
+        resolvers are skipped. Falls back to the prefix of this invocation's
+        own message content when no resolver yields anything.
+        """
+        found: list[str] = []
+
+        def add(value: Any) -> None:
+            if isinstance(value, str):
+                if value:
+                    found.append(value)
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                for item in value:
+                    if isinstance(item, str) and item:
+                        found.append(item)
+
+        add(getattr(ctx, "prefix", None))
+        message = getattr(ctx, "message", None)
+        get_prefix = getattr(self.bot, "get_prefix", None)
+        if callable(get_prefix):
+            try:
+                result = get_prefix(message)
+                if inspect.isawaitable(result):
+                    result = await result
+            except Exception:
+                result = None
+            add(result)
+        cache = getattr(self.bot, "_prefix_cache", None)
+        get_prefixes = getattr(cache, "get_prefixes", None)
+        if callable(get_prefixes):
+            try:
+                result = get_prefixes(getattr(channel, "guild", None))
+                if inspect.isawaitable(result):
+                    result = await result
+            except Exception:
+                result = None
+            add(result)
+        add(getattr(self.bot, "command_prefix", None))
+        if not found:
+            inferred = _invocation_prefix_from_content(getattr(message, "content", None))
+            if inferred:
+                found.append(inferred)
+        return sorted(dict.fromkeys(found), key=len, reverse=True)
+
     async def _stream_log(
         self,
         channel: discord.TextChannel,
@@ -2837,6 +3202,7 @@ class Countegrity(commands.Cog):
         allow_same_before: Optional[int] = 0,
         progress: Optional[Callable[[int], Awaitable[None]]] = None,
         exclude_message_id: Optional[int] = None,
+        exclude_predicate: Optional[Callable[[Record], bool]] = None,
     ) -> tuple[LogValidator, bool]:
         """Stream the whole log into a :class:`LogValidator`.
 
@@ -2848,12 +3214,15 @@ class Countegrity(commands.Cog):
         refuse rather than act on a partial derivation. *progress*, when given,
         is called with the running record count after every chunk that leaves
         more to read. Each chunk starts after the previous chunk's last record,
-        so a covered log costs one read. *exclude_message_id* is read past but
-        left out of the derivation (the invoking command message); its id still
-        becomes the validator's tip, so the enabled checkpoint covers it.
+        so a covered log costs one read. *exclude_message_id* and
+        *exclude_predicate* mark invoking command messages: read past and left
+        out of the derivation, while their ids still become the validator's
+        tip so the enabled checkpoint covers them.
         """
         validator = LogValidator(
-            allow_same_before=allow_same_before, exclude_message_id=exclude_message_id
+            allow_same_before=allow_same_before,
+            exclude_message_id=exclude_message_id,
+            exclude_predicate=exclude_predicate,
         )
         after: Optional[int] = None
         while True:
@@ -2876,6 +3245,7 @@ class Countegrity(commands.Cog):
         *,
         progress: Optional[Callable[[int], Awaitable[None]]] = None,
         exclude_message_id: Optional[int] = None,
+        exclude_predicate: Optional[Callable[[Record], bool]] = None,
     ) -> EnableScan:
         """Validate the whole channel log for an enable, in bounded chunks.
 
@@ -2890,7 +3260,10 @@ class Countegrity(commands.Cog):
         no later fold can repair a checkpoint derived from one.
         """
         validator, failed = await self._stream_log(
-            channel, progress=progress, exclude_message_id=exclude_message_id
+            channel,
+            progress=progress,
+            exclude_message_id=exclude_message_id,
+            exclude_predicate=exclude_predicate,
         )
         if failed:
             return EnableScan(ok=False, reason=unreadable_reason(channel))

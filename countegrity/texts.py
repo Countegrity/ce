@@ -279,7 +279,9 @@ def broken_log_reason(channel: discord.TextChannel) -> str:
         f"Counting is not enabled in {channel.mention}: the channel log is not a "
         "clean count sequence from 1 (non-counting messages, or the first counts "
         "are missing). Nothing was deleted. Clear the non-counting messages, or "
-        "enable counting in an empty channel, then run this command again."
+        "enable counting in an empty channel, then run this command again. If a "
+        "previous setchannel attempt left its command message in the channel, "
+        "delete that message too."
     )
 
 

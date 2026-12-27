@@ -46,6 +46,7 @@ def make_message(
     extra=False,
     created_at=None,
     pinned=False,
+    message_type=discord.MessageType.default,
 ):
     message = MagicMock(spec=discord.Message)
     message.channel = channel
@@ -64,6 +65,11 @@ def make_message(
     message.activity = None
     message.created_at = created_at or datetime.now(timezone.utc)
     message.pinned = pinned
+    message.type = message_type
+    message.is_system = lambda: message.type not in (
+        discord.MessageType.default,
+        discord.MessageType.reply,
+    )
     message.delete = AsyncMock()
     message.edit = AsyncMock()
     return message
@@ -194,6 +200,9 @@ def scan_channel(channel, records):
             webhook=r.webhook_id,
             created_at=r.created_at,
             pinned=r.pinned,
+            message_type=(
+                discord.MessageType.pins_add if r.is_system else discord.MessageType.default
+            ),
         )
         for r in records
     ]
@@ -221,6 +230,9 @@ def real_history_channel(channel, records):
             webhook=r.webhook_id,
             created_at=r.created_at,
             pinned=r.pinned,
+            message_type=(
+                discord.MessageType.pins_add if r.is_system else discord.MessageType.default
+            ),
         )
         for r in records
     ]
@@ -245,7 +257,18 @@ def recency_channel(channel, records):
     ``history(limit=1, oldest_first=False)`` must yield the newest message
     first; ``oldest_first=True`` yields records oldest first.
     """
-    messages = [make_message(channel, r.content, r.author_id, r.message_id) for r in records]
+    messages = [
+        make_message(
+            channel,
+            r.content,
+            r.author_id,
+            r.message_id,
+            message_type=(
+                discord.MessageType.pins_add if r.is_system else discord.MessageType.default
+            ),
+        )
+        for r in records
+    ]
 
     def history(*, limit=None, after=None, oldest_first=None):
         seq = sorted(messages, key=lambda m: m.id)
@@ -324,6 +347,7 @@ def wipe_state(*, kind="delete"):
 async def ctx_for(channel):
     ctx = MagicMock()
     ctx.channel = channel
+    ctx.prefix = "!"
     # commands that post a reply and edit it as they work (setchannel's
     # validation) need a real message back from send
     ctx.send = AsyncMock(return_value=make_message(channel, "reply", 999, 500, bot=True))
@@ -418,7 +442,15 @@ def fetch_from_log(channel, log):
     """Resolve ``fetch_message`` in *channel* from the records in *log*."""
     by_id = {
         r.message_id: make_message(
-            channel, r.content, r.author_id, r.message_id, bot=r.is_bot, webhook=r.webhook_id
+            channel,
+            r.content,
+            r.author_id,
+            r.message_id,
+            bot=r.is_bot,
+            webhook=r.webhook_id,
+            message_type=(
+                discord.MessageType.pins_add if r.is_system else discord.MessageType.default
+            ),
         )
         for r in log
     }
