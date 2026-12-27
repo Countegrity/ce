@@ -57,6 +57,7 @@ from .enable import (
 )
 from .ledger import (
     ACCEPTED,
+    GAP_JUMP,
     IGNORED,
     Ledger,
     Record,
@@ -77,6 +78,7 @@ from .texts import (
     edit_notice_text,
     edited_tip_notice_text,
     enable_refusal_text,
+    format_count,
     format_number,
     same_author_status_text,
     unreadable_reason,
@@ -770,6 +772,16 @@ class Countegrity(commands.Cog):
         async with self._lock_for(channel.id):
             await self._handle_message(message)
 
+    @staticmethod
+    def _already_recorded(ledger: Ledger, record: Record, number: Optional[int]) -> bool:
+        """True when *record* is already the ledger row for its own number."""
+        return (
+            record.is_countable
+            and number is not None
+            and number <= ledger.current
+            and ledger.entries.get(number) == record.message_id
+        )
+
     async def _handle_message(self, message: discord.Message) -> None:
         """Process one message under the channel lock (the testable core)."""
         channel = message.channel  # type: ignore[attr-defined]  # TextChannel by caller
@@ -787,7 +799,36 @@ class Countegrity(commands.Cog):
         if ledger is None:
             log.warning("ignoring message in %s: stored checkpoint is unreadable", channel.id)
             return
-        verdict = ledger.ingest(self._record_from_message(message))
+        record = self._record_from_message(message)
+        number = parse_count(record.content)
+        if self._already_recorded(ledger, record, number):
+            # this exact message is already recorded at its number (a fold
+            # ingested it first, or its gateway event arrived late): not a
+            # duplicate count, and it must not be deleted
+            return
+        verdict = ledger.ingest(record)
+        if verdict.kind == GAP_JUMP and ledger.mask.bit_length() <= ledger.current + 1:
+            # The checkpoint can lag the log after a gateway gap or a restart
+            # whose drain has not run: fold what sits between the checkpoint
+            # and this message before rejecting it as a jump. Rows already
+            # recorded above the checkpoint (an unprovable store-cache run)
+            # are not a gateway gap and keep their existing treatment.
+            if await self._fold_missed_tail(channel, before_message_id=message.id):
+                state = await self._get_state_fast(channel)
+                if state is None:
+                    return
+                if self._frozen(channel, state):
+                    await self._delete_message(message)
+                    return
+                ledger = await self._live_ledger(channel, state)
+                if ledger is None:
+                    log.warning(
+                        "ignoring message in %s: stored checkpoint is unreadable", channel.id
+                    )
+                    return
+                if self._already_recorded(ledger, record, number):
+                    return
+                verdict = ledger.ingest(record)
         if verdict.kind == ACCEPTED:
             await self._save_state(
                 channel, self._state_from_ledger(state, ledger, last_message_id=message.id)
@@ -1086,13 +1127,29 @@ class Countegrity(commands.Cog):
     # catch-up: re-evaluate recent logs on every new addition
     # ------------------------------------------------------------------ #
 
-    def _schedule_catch_up(self, channel: discord.TextChannel) -> None:
-        self._schedule_task(self._catch_ups, channel.id, self._run_catch_up(channel))
+    def _schedule_catch_up(self, channel: discord.TextChannel, *, debounce: bool = True) -> None:
+        """Arm a tail fold; a debounced call never pushes out a pending one.
 
-    async def _run_catch_up(self, channel: discord.TextChannel) -> None:
+        Replacing the pending task on every message would starve the catch-up
+        on a channel where people keep posting inside the debounce window: the
+        first armed fold runs on its own schedule while the channel lock keeps
+        it consistent with live traffic.
+        """
+        if debounce:
+            pending = self._catch_ups.get(channel.id)
+            if pending is not None and not pending.done():
+                return
+        self._schedule_task(
+            self._catch_ups,
+            channel.id,
+            self._run_catch_up(channel, debounce=debounce),
+        )
+
+    async def _run_catch_up(self, channel: discord.TextChannel, *, debounce: bool = True) -> None:
         task = asyncio.current_task()
         try:
-            await asyncio.sleep(self.tuning.catch_up_debounce_seconds)
+            if debounce:
+                await asyncio.sleep(self.tuning.catch_up_debounce_seconds)
             await self._catch_up(channel)
         except asyncio.CancelledError:
             pass
@@ -1103,10 +1160,11 @@ class Countegrity(commands.Cog):
 
     async def _catch_up(self, channel: discord.TextChannel) -> None:
         """Replay everything newer than the checkpoint and reconcile state."""
-        snapshot = await self._get_state_fast(channel)
-        if snapshot is None or snapshot.get("last_message_id") is None:
-            return
-        await self._fold_tail(channel, snapshot, page_cap=self.tuning.catch_up_page_cap)
+        async with self._lock_for(channel.id):
+            snapshot = await self._get_state_fast(channel)
+            if snapshot is None or snapshot.get("last_message_id") is None:
+                return
+            await self._fold_tail_locked(channel, snapshot, page_cap=self.tuning.catch_up_page_cap)
 
     async def _reconcile_tail(self, channel: discord.TextChannel) -> None:
         """Fold everything newer than a re-derived checkpoint before live counting.
@@ -1115,8 +1173,8 @@ class Countegrity(commands.Cog):
         channel whose log still moved while it read is restored only once the
         whole unread tail is folded into the derivation, so the first live
         counts are judged against the true tip instead of being deleted as gap
-        jumps. Folds in bounded pages until the log is covered; the lock is
-        held by the caller so no live traffic can outrun it. Read-only
+        jumps. Folds in bounded pages until the log is covered; each fold
+        takes the channel lock, so the caller must not hold it. Read-only
         (``enforce=False``): the recovery is documented to delete nothing, so
         its violations are left for the daily sweep to enforce.
         """
@@ -1129,14 +1187,32 @@ class Countegrity(commands.Cog):
         *,
         page_cap: int,
         enforce: bool = True,
+        before_id: Optional[int] = None,
     ) -> bool:
-        """One bounded tail fold: replay *page_cap* pages newer than the
-        checkpoint into it. Returns True when the read hit the cap, so the
-        audit's drain loop knows more traffic may remain. The store-cache
-        absorb returns ``True`` only when it could *not* fold everything in
-        one page past the cache: an absorb that reached the log's tip reports
-        ``False`` so a caller that counts reads against a page budget (the
-        drain loop) does not burn a second page on nothing.
+        """Fold the tail under the channel lock (the testable entry point)."""
+        async with self._lock_for(channel.id):
+            return await self._fold_tail_locked(
+                channel, snapshot, page_cap=page_cap, enforce=enforce, before_id=before_id
+            )
+
+    async def _fold_tail_locked(
+        self,
+        channel: discord.TextChannel,
+        snapshot: dict[str, Any],
+        *,
+        page_cap: int,
+        enforce: bool = True,
+        before_id: Optional[int] = None,
+    ) -> bool:
+        """One bounded tail fold, with the channel lock held by the caller.
+
+        Replay *page_cap* pages newer than the checkpoint into it. Returns True
+        when the read hit the cap, so the audit's drain loop knows more traffic
+        may remain. The store-cache absorb returns ``True`` only when it could
+        *not* fold everything in one page past the cache: an absorb that
+        reached the log's tip reports ``False`` so a caller that counts reads
+        against a page budget (the drain loop) does not burn a second page on
+        nothing.
 
         ``enforce=False`` validates without enforcing: rule-breaking records
         are skipped over instead of deleted, and no break notice is posted.
@@ -1154,11 +1230,13 @@ class Countegrity(commands.Cog):
             channel, snapshot, offender_message_id
         )
         if self._store_mode():
-            absorbed = await self._fold_from_cache(channel, snapshot, enforce=enforce)
+            absorbed = await self._fold_from_cache(
+                channel, snapshot, enforce=enforce, before_id=before_id
+            )
             if absorbed is not None:
                 return absorbed
         records, truncated, _ = await self._read_history(
-            channel, after=snapshot["last_message_id"], page_cap=page_cap
+            channel, after=snapshot["last_message_id"], page_cap=page_cap, before_id=before_id
         )
         if not records:
             if healed:
@@ -1174,6 +1252,37 @@ class Countegrity(commands.Cog):
         )
         await self._save_state_if_unchanged(channel, snapshot, new_state)
         return bool(truncated)
+
+    async def _fold_missed_tail(
+        self, channel: discord.TextChannel, *, before_message_id: int
+    ) -> bool:
+        """Fold the tail between the checkpoint and a live message (lock held).
+
+        A GAP_JUMP means the checkpoint is waiting for numbers the log may
+        already hold: after a gateway gap or a restart the missed counts sit in
+        history with no live event of their own. Fold them in bounded pages,
+        stopping before the live message so that message is still classified by
+        the live path; returns True when the checkpoint advanced.
+        """
+        moved = False
+        while True:
+            snapshot = await self._get_state_fast(channel)
+            if snapshot is None or snapshot.get("last_message_id") is None:
+                return moved
+            if snapshot.get("notice") is not None:
+                return moved
+            more = await self._fold_tail_locked(
+                channel,
+                snapshot,
+                page_cap=self.tuning.catch_up_page_cap,
+                before_id=before_message_id,
+            )
+            after = await self._get_state_fast(channel)
+            if after is None or after.get("last_message_id") == snapshot.get("last_message_id"):
+                return moved
+            moved = True
+            if not more:
+                return moved
 
     async def _settle_records(
         self,
@@ -1212,6 +1321,7 @@ class Countegrity(commands.Cog):
         snapshot: dict[str, Any],
         *,
         enforce: bool = True,
+        before_id: Optional[int] = None,
     ) -> Optional[bool]:
         """Absorb the store cache's ahead-of-checkpoint accepts, or ``None``.
 
@@ -1256,7 +1366,9 @@ class Countegrity(commands.Cog):
         # absorb just skipped, repriced from the tip instead of the stale
         # checkpoint. The jump and the probe fold persist in one save, so the
         # merge guard still compares against this fold's original snapshot.
-        records, truncated, _ = await self._read_history(channel, after=mid, page_cap=1)
+        records, truncated, _ = await self._read_history(
+            channel, after=mid, page_cap=1, before_id=before_id
+        )
         await self._settle_records(channel, snapshot, ledger, records, enforce=enforce)
         last_message_id = records[-1].message_id if records else mid
         new_state = self._state_from_ledger(snapshot, ledger, last_message_id=last_message_id)
@@ -1290,24 +1402,52 @@ class Countegrity(commands.Cog):
         """The websocket dropped: the cog saw no events until it reconnects."""
         self._gateway_down_at = time.monotonic()
 
-    async def _close_gateway_gap(self) -> None:
+    def _close_gateway_gap(self) -> bool:
         """Mark the last missed-events window over (idempotent: a reconnect
-        fires several ready-ish events, the first one closes the gap)."""
-        if self._gateway_down_at is not None:
-            self._gateway_down_at = None
-            self._last_gap_ended_at = _now_iso()
+        fires several ready-ish events, the first one closes the gap).
+
+        Returns True only when this call closed a gap, so the caller can arm
+        the tail recovery once per connection instead of per event.
+        """
+        if self._gateway_down_at is None:
+            return False
+        self._gateway_down_at = None
+        self._last_gap_ended_at = _now_iso()
+        return True
+
+    async def _arm_gateway_catch_ups(self, *, immediate: bool = False) -> None:
+        """Arm a tail fold for every counting channel after a gateway event.
+
+        Missed counts posted while the connection was down have no live event
+        of their own: the fold runs (immediately on a resumed session, after
+        the normal debounce otherwise) instead of waiting up to the audit
+        interval, and the live GAP_JUMP check still verifies any message that
+        reaches the gateway before the fold finishes.
+        """
+        for guild in list(self.bot.guilds):
+            if await self.bot.cog_disabled_in_guild(self, guild):
+                continue
+            channels = await self.config.guild(guild).channels()
+            for channel_id in channels:
+                channel = self._text_channel(channel_id)
+                if channel is None or channel.id in self._repairing:
+                    continue
+                self._schedule_catch_up(channel, debounce=not immediate)
 
     @commands.Cog.listener("on_connect")
     async def on_gateway_connect(self) -> None:
-        await self._close_gateway_gap()
+        if self._close_gateway_gap():
+            await self._arm_gateway_catch_ups()
 
     @commands.Cog.listener("on_ready")
     async def on_gateway_ready(self) -> None:
-        await self._close_gateway_gap()
+        if self._close_gateway_gap():
+            await self._arm_gateway_catch_ups()
 
     @commands.Cog.listener("on_resumed")
     async def on_gateway_resumed(self) -> None:
-        await self._close_gateway_gap()
+        self._close_gateway_gap()
+        await self._arm_gateway_catch_ups(immediate=True)
 
     async def _audit_loop(self) -> None:
         try:
@@ -1428,16 +1568,21 @@ class Countegrity(commands.Cog):
         """
         remaining = page_cap
         while remaining is None or remaining > 0:
-            snapshot = await self._get_state_fast(channel)
-            if snapshot is None or snapshot.get("last_message_id") is None:
-                return
-            if snapshot.get("notice") is not None:
-                return  # a repair notice freezes the channel: the fold is pointless
             used = self.tuning.catch_up_page_cap
             if remaining is not None:
                 used = min(used, remaining)
+            async with self._lock_for(channel.id):
+                snapshot = await self._get_state_fast(channel)
+                if snapshot is None or snapshot.get("last_message_id") is None:
+                    return
+                if snapshot.get("notice") is not None:
+                    return  # a repair notice freezes the channel: the fold is pointless
+                more = await self._fold_tail_locked(
+                    channel, snapshot, page_cap=used, enforce=enforce
+                )
+            if remaining is not None:
                 remaining -= used
-            if not await self._fold_tail(channel, snapshot, page_cap=used, enforce=enforce):
+            if not more:
                 return
 
     async def _recover_unproven_checkpoint(
@@ -1882,6 +2027,7 @@ class Countegrity(commands.Cog):
         stop_above: Optional[int] = None,
         recorded: Optional[Mapping[int, int]] = None,
         span_top: Optional[int] = None,
+        before_id: Optional[int] = None,
     ) -> tuple[list[Record], bool, bool]:
         """Fetch up to ``page_cap * 100`` records oldest-first after *after*
         (or the channel start); `(records, truncated, failed)`. When
@@ -1935,6 +2081,12 @@ class Countegrity(commands.Cog):
         capped read as complete-up-to-the-cap, but a failed one says nothing
         about where the log ends and must be refused.
 
+        When *before_id* is given, records at or after that message id are left
+        out of the read: a live gap fold stops before the message it is
+        judging, so that message is still classified by the live path. Nothing
+        at or past the bound counts as truncation, because the read reached
+        the end of the range it was asked for.
+
         Requests are paced at page boundaries (every 100 records; ``sleep``
         fires only when the next page is actually about to be fetched) so a
         backlog drain issues at most ~5 requests/second, a bound that holds
@@ -1952,6 +2104,8 @@ class Countegrity(commands.Cog):
         after_obj = None if after is None else discord.Object(id=after)
         try:
             async for message in channel.history(limit=None, after=after_obj, oldest_first=True):
+                if before_id is not None and message.id >= before_id:
+                    break  # the live message being judged is not part of the fold
                 beyond_span = span_top is None or message.id > span_top
                 if beyond_span and past_span >= message_cap:
                     # A record past the cap and past the span's own records: the
@@ -2269,8 +2423,8 @@ class Countegrity(commands.Cog):
             next_count = int(state.get("current", missing)) + 1
             await self._post_live_notice(
                 channel,
-                f"Count {format_number(missing)} is valid again, so the repair notice was "
-                f"removed. Next count: {format_number(next_count)}.",
+                f"Count {format_count(missing)} is valid again, so the repair notice was "
+                f"removed. Next count: {format_count(next_count)}.",
             )
 
     async def _try_heal_edit_notice(
@@ -2459,8 +2613,8 @@ class Countegrity(commands.Cog):
             await self._save_state(channel, state)
             self._notice_views.pop(interaction.message.id, None)
         await interaction.followup.send(
-            f"Channel truncated at {format_number(known_good)} ({deleted} messages deleted). "
-            f"Counting resumes at {format_number(known_good + 1)}.",
+            f"Channel truncated at {format_count(known_good)} ({deleted} messages deleted). "
+            f"Counting resumes at {format_count(known_good + 1)}.",
             ephemeral=True,
         )
 
@@ -2638,7 +2792,9 @@ class Countegrity(commands.Cog):
                 await reply.update(validating_progress_text(channel, messages))
 
             gap_marker = self._last_gap_ended_at
-            scan = await self._scan_log(channel, progress=progress)
+            scan = await self._scan_log(
+                channel, progress=progress, exclude_message_id=ctx.message.id
+            )
             if not scan.ok:
                 await reply.update(enable_refusal_text(channel, scan.reason, scan.violations))
                 return
@@ -2665,10 +2821,10 @@ class Countegrity(commands.Cog):
             if scan.auto_threshold:
                 limit = int(state["allow_same_before"])
                 text += (
-                    f"Historical same-author counts up to {format_number(limit)} were kept; "
-                    f"from {format_number(limit + 1)} on, counts must alternate between people. "
+                    f"Historical same-author counts up to {format_count(limit)} were kept; "
+                    f"from {format_count(limit + 1)} on, counts must alternate between people. "
                 )
-            text += f"Next count: {format_number(int(state['current']) + 1)}."
+            text += f"Next count: {format_count(int(state['current']) + 1)}."
             await reply.update(text)
         finally:
             if self._pending_enables.get(channel.id) is pending:  # never another run's queue
@@ -2680,6 +2836,7 @@ class Countegrity(commands.Cog):
         *,
         allow_same_before: Optional[int] = 0,
         progress: Optional[Callable[[int], Awaitable[None]]] = None,
+        exclude_message_id: Optional[int] = None,
     ) -> tuple[LogValidator, bool]:
         """Stream the whole log into a :class:`LogValidator`.
 
@@ -2691,9 +2848,13 @@ class Countegrity(commands.Cog):
         refuse rather than act on a partial derivation. *progress*, when given,
         is called with the running record count after every chunk that leaves
         more to read. Each chunk starts after the previous chunk's last record,
-        so a covered log costs one read.
+        so a covered log costs one read. *exclude_message_id* is read past but
+        left out of the derivation (the invoking command message); its id still
+        becomes the validator's tip, so the enabled checkpoint covers it.
         """
-        validator = LogValidator(allow_same_before=allow_same_before)
+        validator = LogValidator(
+            allow_same_before=allow_same_before, exclude_message_id=exclude_message_id
+        )
         after: Optional[int] = None
         while True:
             records, truncated, failed = await self._read_history(
@@ -2714,6 +2875,7 @@ class Countegrity(commands.Cog):
         channel: discord.TextChannel,
         *,
         progress: Optional[Callable[[int], Awaitable[None]]] = None,
+        exclude_message_id: Optional[int] = None,
     ) -> EnableScan:
         """Validate the whole channel log for an enable, in bounded chunks.
 
@@ -2727,7 +2889,9 @@ class Countegrity(commands.Cog):
         A read that fails refuses the enable: a partial log proves nothing, and
         no later fold can repair a checkpoint derived from one.
         """
-        validator, failed = await self._stream_log(channel, progress=progress)
+        validator, failed = await self._stream_log(
+            channel, progress=progress, exclude_message_id=exclude_message_id
+        )
         if failed:
             return EnableScan(ok=False, reason=unreadable_reason(channel))
         if not validator.accepted:
@@ -2849,7 +3013,7 @@ class Countegrity(commands.Cog):
             current = int(state["current"])
             if before < current:
                 return (
-                    f"{channel.mention} is already at count {format_number(current)}. "
+                    f"{channel.mention} is already at count {format_count(current)}. "
                     "The same-author limit can only be raised from here (set it to at least "
                     "the current count); lowering it would mark already-recorded counts as "
                     "breaches on the next scan."
@@ -2869,8 +3033,8 @@ class Countegrity(commands.Cog):
                 return
             lines = [
                 "Counting is enabled in this channel.",
-                f"Current count: {format_number(int(state['current']))}",
-                f"Next expected: {format_number(int(state['current']) + 1)}",
+                f"Current count: {format_count(int(state['current']))}",
+                f"Next expected: {format_count(int(state['current']) + 1)}",
                 f"Counts recorded: {format_number(len(self._entries_of(state)))}",
             ]
             last_author = state.get("last_author")
@@ -2882,7 +3046,7 @@ class Countegrity(commands.Cog):
             lines.append(same_author_status_text(int(state.get("allow_same_before", 0))))
             notice = state.get("notice")
             if notice:
-                missing = format_number(notice["missing_number"])
+                missing = format_count(notice["missing_number"])
                 if notice.get("kind") == "edit":
                     offender = notice.get("offender_id")
                     who = f" edited by <@{offender}>" if offender else " (edited)"

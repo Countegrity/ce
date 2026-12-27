@@ -40,6 +40,7 @@ __all__ = [
     "edit_notice_text",
     "edited_tip_notice_text",
     "enable_refusal_text",
+    "format_count",
     "format_number",
     "same_author_status_text",
     "unreadable_reason",
@@ -92,6 +93,24 @@ def format_number(value: Optional[int]) -> str:
             return str(value)
 
 
+# More digits than this cannot be typed back and would risk Discord's limit.
+_COUNT_TOKEN_MAX_DIGITS = 30
+
+
+def format_count(value: Optional[int]) -> str:
+    """Render a count token as bare digits so a user can type it back.
+
+    ``parse_count`` rejects grouping separators, so counts must never be
+    humanized. Absurdly long integers (a single Discord message can carry
+    2000 digits) still fall back to scientific form to stay bounded.
+    """
+    if value is None:
+        return "?"
+    if len(str(abs(value))) > _COUNT_TOKEN_MAX_DIGITS:
+        return _scientific(value)
+    return str(value)
+
+
 def _scientific(value: int) -> str:
     """A bounded scientific rendering of *value* (7 significant digits).
 
@@ -120,11 +139,11 @@ def _jump_link(channel: discord.TextChannel, message_id: int) -> str:
 def break_notice_text(verdict: Verdict, offender_id: int) -> str:
     """The rejection notice for *verdict*, naming the message's author."""
     who = f"<@{offender_id}>, "
-    expected = format_number(verdict.expected)
+    expected = format_count(verdict.expected)
     reason = _BREAK_REASON.get(verdict.kind)
     if reason is not None:
         return f"{who}{reason}. Next count: {expected}."
-    number = format_number(verdict.number)
+    number = format_count(verdict.number)
     return f"{who}expected {expected}, got {number}. Message deleted. Next count: {expected}."
 
 
@@ -136,7 +155,7 @@ def edited_tip_notice_text(number: int, offender_id: int) -> str:
     every other automatic-enforcement notice: who, what happened, next.
     """
     who = f"<@{offender_id}>, "
-    number_text = format_number(number)
+    number_text = format_count(number)
     return (
         f"{who}the message that counts {number_text} no longer reads as {number_text}, "
         f"so I deleted it. Next count: {number_text}."
@@ -161,7 +180,7 @@ def catch_up_notice_text(
         mentions += f", and {format_number(len(offenders) - mention_cap)} more users"
     return (
         f"Deleted {format_number(len(violations))} messages that broke the count "
-        f"sequence: {mentions}. Next count: {format_number(expected)}."
+        f"sequence: {mentions}. Next count: {format_count(expected)}."
     )
 
 
@@ -172,10 +191,10 @@ def catch_up_notice_text(
 
 def delete_notice_text(channel: discord.TextChannel, missing_number: int, known_good: int) -> str:
     return (
-        f"{channel.mention}: the message for count {format_number(missing_number)} is gone, "
+        f"{channel.mention}: the message for count {format_count(missing_number)} is gone, "
         f"so the sequence cannot continue safely. An admin can repair this: everything after "
-        f"the last intact count ({format_number(known_good)}) will be deleted and counting "
-        f"resumes at {format_number(missing_number)}. Use the button below to confirm."
+        f"the last intact count ({format_count(known_good)}) will be deleted and counting "
+        f"resumes at {format_count(missing_number)}. Use the button below to confirm."
     )
 
 
@@ -191,17 +210,17 @@ def edit_notice_text(
     The message reference is a masked jump link when a message id exists.
     """
     who = f"<@{offender_id}>, " if offender_id is not None else ""
-    message_ref = f"the message that counts {format_number(missing_number)}"
+    message_ref = f"the message that counts {format_count(missing_number)}"
     if offender_message_id is not None:
         message_ref = f"[{message_ref}]({_jump_link(channel, offender_message_id)})"
     return (
         f"{channel.mention}: {who}{message_ref} no longer reads as "
-        f"{format_number(missing_number)}, so the sequence cannot continue safely. "
-        f"Edit that message back to {inline(str(missing_number))} with nothing else "
+        f"{format_count(missing_number)}, so the sequence cannot continue safely. "
+        f"Edit that message back to {inline(format_count(missing_number))} with nothing else "
         f"attached and the channel resumes; this repair notice is removed automatically "
         f"once the count is valid again. Otherwise an admin can confirm the repair: "
-        f"everything after the last intact count ({format_number(known_good)}) is "
-        f"deleted and counting resumes at {format_number(missing_number)}. Use the "
+        f"everything after the last intact count ({format_count(known_good)}) is "
+        f"deleted and counting resumes at {format_count(missing_number)}. Use the "
         f"button below to confirm."
     )
 
@@ -293,7 +312,7 @@ def enable_refusal_text(
         line = f"- <{_jump_link(channel, record.message_id)}>"
         count = parse_count(record.content or "")
         if count is not None:
-            line += f" {inline(format_number(count))}"
+            line += f" {inline(format_count(count))}"
         line += f": {violation_reason(verdict)}"
         lines.append(line)
     if total > len(violations):
@@ -308,7 +327,7 @@ def same_author_status_text(limit: int) -> str:
     if limit:
         return (
             f"Same-author counting is allowed up to count "
-            f"{format_number(limit)}; the author lock starts at "
-            f"{format_number(limit + 1)}."
+            f"{format_count(limit)}; the author lock starts at "
+            f"{format_count(limit + 1)}."
         )
     return "Same-author counting is blocked: counts must alternate between people."

@@ -114,20 +114,32 @@ class LogValidator:
     *allow_same_before* is the strict pass's lock limit (the enable uses the
     default, 0: no checkpoint exists yet; the lost-checkpoint recovery passes
     the stored limit so a lenient-bot log re-derives as it did live).
+    *exclude_message_id* is a message read from the log but left out of the
+    derivations (the ``setchannel`` invocation itself, which sits in the target
+    channel's history and is not a count); its position still advances the
+    read tip so a later catch-up does not replay it as a violation.
     """
 
-    def __init__(self, *, allow_same_before: Optional[int] = 0) -> None:
+    def __init__(
+        self,
+        *,
+        allow_same_before: Optional[int] = 0,
+        exclude_message_id: Optional[int] = None,
+    ) -> None:
         self.strict = Ledger(allow_same_before=allow_same_before)
         self.permissive = Ledger(allow_same_before=None)
         self.violations = ViolationSample()
         self.records = 0  # every record read, for the progress notice
         self.tip: Optional[int] = None  # the newest record read
         self._strict_clean = True
+        self._exclude_message_id = exclude_message_id
 
     def ingest(self, record: Record) -> None:
         """Feed one record, in log order."""
         self.records += 1
         self.tip = record.message_id
+        if record.message_id == self._exclude_message_id:
+            return  # the invoking command message: read, but never a count
         if not record.is_countable:
             return  # never a count (rule 1): skip the derivations entirely
         if self.strict.ingest(record).is_violation:
