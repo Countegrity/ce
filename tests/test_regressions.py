@@ -85,7 +85,9 @@ async def test_lost_pending_repair_notice_does_not_freeze_silently(cc):
     notice = standup_notice(channel)  # the re-posted notice resolves to this
     await seed_upto(cog, channel, 5, last_message_id=5)
     state = await cog._get_state(channel)
-    state["notice"] = make_delete_notice(900, 3, known_good=2, known_good_message_id=2)
+    state["notice"] = make_delete_notice(
+        900, 3, known_good=2, known_good_message_id=2, known_good_author=101
+    )
     await cog._save_state(channel, state)
 
     # the notice message itself no longer exists; its anchor count does, so
@@ -286,7 +288,9 @@ async def test_deleting_the_pending_notice_reposts_it(cc):
     notice = standup_notice(channel)
     await seed_upto(cog, channel, 5, last_message_id=5)
     state = await cog._get_state(channel)
-    state["notice"] = make_delete_notice(900, 3, known_good=2, known_good_message_id=2)
+    state["notice"] = make_delete_notice(
+        900, 3, known_good=2, known_good_message_id=2, known_good_author=100
+    )
     await cog._save_state(channel, state)
     # the notice (900) is gone; the anchor it names is still there
     fetch_map(channel, {notice.id: notice, 2: make_message(channel, "2", 100, 2)})

@@ -99,11 +99,12 @@ class _FetchState(Enum):
     FOUND = "found"
     GONE = "gone"
     UNAVAILABLE = "unavailable"
+    INTACT = "intact"  # found and still reads as its count (offender probes only)
 
 
 @dataclass(frozen=True)
 class _FetchResult:
-    """Outcome of a message fetch; ``UNAVAILABLE`` is not absence."""
+    """Outcome of a message fetch or an offender probe; ``UNAVAILABLE`` is not absence."""
 
     state: _FetchState
     message: Optional[discord.Message] = None
@@ -119,6 +120,10 @@ class _FetchResult:
     @property
     def unavailable(self) -> bool:
         return self.state is _FetchState.UNAVAILABLE
+
+    @property
+    def intact(self) -> bool:
+        return self.state is _FetchState.INTACT
 
 
 @dataclass(frozen=True)
@@ -442,20 +447,9 @@ class Countegrity(commands.Cog):
         return next((n for n, mid in entries.items() if mid == message_id), None)
 
     @staticmethod
-    def _fold_after(state: Mapping[str, Any]) -> tuple[bool, Optional[int]]:
-        """(allowed, after) for a tail fold from *state*.
-
-        A fresh enabled-empty channel (``current == 0``, no tip) reads from the
-        channel start so a first count missed while the bot was down is still
-        folded. Recorded progress with no tip is an unreadable checkpoint: never
-        guess by reading the whole channel into it.
-        """
-        last = state.get("last_message_id")
-        if last is not None:
-            return True, last
-        if _as_int(state.get("current", 0)) == 0:
-            return True, None
-        return False, None
+    def _fold_after(state: Mapping[str, Any]) -> Optional[int]:
+        """Message id a tail fold from *state* reads after, or None for the start."""
+        return state["last_message_id"]
 
     def _checkpoint_unproven(self, state: dict[str, Any]) -> bool:
         """True when the state records progress its ledger rows cannot prove.
@@ -655,8 +649,6 @@ class Countegrity(commands.Cog):
         store = self._store_for(channel)
         await store.ensure_loaded()
         state = dict(raw)
-        state.pop("ledger", None)
-        state.pop("_mask", None)
         state["ledger"] = store.entries if fast else dict(store.entries)
         state["_mask"] = store.mask  # already-known bitset for _save_state
         return state
@@ -808,9 +800,11 @@ class Countegrity(commands.Cog):
     @commands.Cog.listener("on_message_without_command")
     async def on_message_without_command(self, message: discord.Message) -> None:
         """Live check: evaluate every new message in a counting channel."""
-        if message.author.bot:
-            return
         if _is_system_message(message):
+            return
+        # Ordinary bots are ignored; webhook messages may carry author.bot
+        # and must still reach the handler so they are enforced.
+        if message.author.bot and getattr(message, "webhook_id", None) is None:
             return
         channel = message.channel
         guild = getattr(channel, "guild", None)
@@ -1235,8 +1229,6 @@ class Countegrity(commands.Cog):
             snapshot = await self._get_state_fast(channel)
             if snapshot is None:
                 return
-            if not self._fold_after(snapshot)[0]:
-                return
             await self._fold_tail_locked(channel, snapshot, page_cap=self.tuning.catch_up_page_cap)
 
     async def _reconcile_tail(self, channel: discord.TextChannel) -> None:
@@ -1295,9 +1287,7 @@ class Countegrity(commands.Cog):
         """
         if self._stand_down(channel, "fold the tail"):
             return False
-        allowed, after = self._fold_after(snapshot)
-        if not allowed:
-            return False
+        after = self._fold_after(snapshot)
         # An edit restored while the bot was down sits outside the fold
         # window: verify the noticed message directly so the repair notice
         # clears once it reads as its count again.
@@ -1343,7 +1333,7 @@ class Countegrity(commands.Cog):
         moved = False
         while True:
             snapshot = await self._get_state_fast(channel)
-            if snapshot is None or not self._fold_after(snapshot)[0]:
+            if snapshot is None:
                 return moved
             if snapshot.get("notice") is not None:
                 return moved
@@ -1654,7 +1644,7 @@ class Countegrity(commands.Cog):
                 used = min(used, remaining)
             async with self._lock_for(channel.id):
                 snapshot = await self._get_state_fast(channel)
-                if snapshot is None or not self._fold_after(snapshot)[0]:
+                if snapshot is None:
                     return
                 if snapshot.get("notice") is not None:
                     return  # a repair notice freezes the channel: the fold is pointless
@@ -1875,6 +1865,8 @@ class Countegrity(commands.Cog):
                 offender = await self._edited_message(channel, state, end)
                 if offender.unavailable:
                     return False  # cannot tell edit from deletion: retry next pass
+                if offender.intact:
+                    return False  # still reads as its count: never an edited tip
                 offender_message = offender.message if offender.found else None
                 await self._advance_audit(
                     channel,
@@ -1909,6 +1901,8 @@ class Countegrity(commands.Cog):
             offender = await self._edited_message(channel, state, missing_number)
             if offender.unavailable:
                 return False  # cannot prove edit vs deletion: retry next pass
+            if offender.intact:
+                return False  # still reads as its count: not an edit
             offender_message = offender.message if offender.found else None
             await self._raise_notice(
                 channel, **self._breach(state, missing_number, edited_message=offender_message)
@@ -2070,17 +2064,24 @@ class Countegrity(commands.Cog):
     async def _edited_message(
         self, channel: discord.TextChannel, state: dict[str, Any], number: int
     ) -> _FetchResult:
-        """The count *number*'s recorded message, when it still exists.
+        """The count *number*'s recorded message, when it exists as an edit.
 
-        Its existence is what tells an edit away from a deletion: a breach whose
-        message can still be fetched was edited until it no longer reads as its
-        count, which the repair notices name so the author can undo it. An
-        unavailable fetch proves neither.
+        FOUND means the message was fetched and no longer reads as *number*:
+        the breach is an edit, which the repair notices name so the author can
+        undo it. GONE means it is missing (a deletion); INTACT means it still
+        reads as its count, so the log read disagrees with the fetch and
+        neither an edit nor a deletion is proven. An unavailable fetch proves
+        neither.
         """
         message_id = (state.get("ledger") or {}).get(number)
         if message_id is None:
             return _FetchResult(_FetchState.GONE)
-        return await self._fetch_message(channel, message_id)
+        fetched = await self._fetch_message(channel, message_id)
+        if fetched.found and self._is_count_record(
+            self._record_from_message(fetched.message), number
+        ):
+            return _FetchResult(_FetchState.INTACT, fetched.message)
+        return fetched
 
     async def _proven_anchor_below(
         self, channel: discord.TextChannel, state: dict[str, Any], missing_number: int
@@ -2549,7 +2550,7 @@ class Countegrity(commands.Cog):
         if existing is not None:
             same_breach = (
                 existing.get("missing_number") == missing_number
-                and existing.get("kind", "delete") == kind
+                and existing["kind"] == kind
             )
             if same_breach:
                 fetched = await self._fetch_message(channel, existing["message_id"])
@@ -2693,10 +2694,7 @@ class Countegrity(commands.Cog):
         """
         if int(notice.get("known_good") or 0) <= 0:
             return True  # the wipe's own floor: nothing to prove
-        anchor_id = notice.get("known_good_message_id")
-        if anchor_id is None:
-            return False
-        fetched = await self._fetch_message(channel, anchor_id)
+        fetched = await self._fetch_message(channel, notice["known_good_message_id"])
         if fetched.unavailable:
             return None
         return fetched.found
@@ -2734,11 +2732,11 @@ class Countegrity(commands.Cog):
         breach = {
             "missing_number": notice["missing_number"],
             "known_good": notice["known_good"],
-            "kind": notice.get("kind", "delete"),
+            "kind": notice["kind"],
             "offender_message_id": notice.get("offender_message_id"),
             "offender_id": notice.get("offender_id"),
-            "anchor_message_id": notice.get("known_good_message_id"),
-            "anchor_author": notice.get("known_good_author"),
+            "anchor_message_id": notice["known_good_message_id"],
+            "anchor_author": notice["known_good_author"],
         }
         if not anchor_holds:
             # the anchor went with it: re-post a notice the admin can confirm
@@ -2800,14 +2798,10 @@ class Countegrity(commands.Cog):
                 )
                 return
             known_good = notice["known_good"]
-            anchor_id = notice.get("known_good_message_id")
-            anchor_author = notice.get("known_good_author")
+            anchor_id = notice["known_good_message_id"]
+            anchor_author = notice["known_good_author"]
             if known_good > 0:
-                fetched = (
-                    _FetchResult(_FetchState.GONE)
-                    if anchor_id is None
-                    else await self._fetch_message(channel, anchor_id)
-                )
+                fetched = await self._fetch_message(channel, anchor_id)
                 if fetched.unavailable:
                     await interaction.followup.send(
                         "The anchor count message could not be fetched right now, so nothing "
@@ -2896,8 +2890,10 @@ class Countegrity(commands.Cog):
     ) -> list[int]:
         """Our own messages in *records* that outlived the bot-message TTL.
 
-        Pinned messages and the pending repair notice (by id and by
-        registered view) are never touched.
+        Messages are recognised by the bot account's author id, so output from
+        another cog sharing the same bot account in the counting channel is
+        also swept once it is older than the TTL. Pinned messages and the
+        pending repair notice (by id and by registered view) are never touched.
         """
         bot_user = getattr(self.bot, "user", None)
         bot_id = getattr(bot_user, "id", None)

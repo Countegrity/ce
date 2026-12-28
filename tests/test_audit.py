@@ -7,7 +7,7 @@ from countegrity.audit import (
     sections_per_pass,
     span_missing,
 )
-from countegrity.ledger import NOT_A_COUNT, SAME_AUTHOR
+from countegrity.ledger import NOT_A_COUNT, SAME_AUTHOR, WEBHOOK
 from tests.helpers import rec
 
 
@@ -114,19 +114,25 @@ def test_replay_section_enforces_the_author_lock_at_the_boundary():
     assert [(v.kind, v.number) for _r, v in violations] == [(SAME_AUTHOR, 3)]
 
 
-def test_replay_section_ignores_bots_and_webhooks():
-    # a bot's message never claims a count: the sequence starts at the first
-    # user message regardless of how many bot messages came before it
+def test_replay_section_ignores_bots_and_enforces_webhooks():
+    # bots never claim a count; webhook messages are violations that do not
+    # advance the derived sequence either, so the user count after one still
+    # re-derives cleanly
     ledger, violations = replay_section(
         {},
         1,
-        3,
-        [rec(1, "1", 999, is_bot=True), rec(2, "1", 100), rec(3, "2", 101)],
+        4,
+        [
+            rec(1, "1", 999, is_bot=True),
+            rec(2, "1", 100),
+            rec(3, "2", 101, webhook_id=7),
+            rec(4, "2", 101),
+        ],
         last_author=None,
         allow_same_before=0,
     )
-    assert violations == []
-    assert ledger.entries == {1: 2, 2: 3}
+    assert [(r.message_id, v.kind) for r, v in violations] == [(3, WEBHOOK)]
+    assert ledger.entries == {1: 2, 2: 4}
     assert ledger.current == 2
 
 

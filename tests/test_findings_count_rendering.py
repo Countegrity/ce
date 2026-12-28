@@ -130,7 +130,14 @@ async def test_enable_reply_next_count_is_bare(config_fr):
 async def test_heal_notice_reply_count_tokens_are_bare(cc):
     cog, channel = cc
     standup_notice(channel)
-    await seed(cog, channel, current=2048, notice=make_delete_notice(900, 2048))
+    await seed(
+        cog,
+        channel,
+        current=2048,
+        notice=make_delete_notice(
+            900, 2048, known_good_message_id=2047, known_good_author=100
+        ),
+    )
     state = await cog._get_state(channel)
     await cog._heal_notice(channel, state)
     text = channel.send.await_args.args[0]

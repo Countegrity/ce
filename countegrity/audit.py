@@ -163,9 +163,9 @@ def replay_section(
 
     Records are expected oldest-first, the order discord's history returns.
     Records that replay as ACCEPTED advance the derived ledger; violations
-    are returned for the caller's deletion gate. Records from bots, webhooks
-    and Discord system messages are ignored, exactly as when the log is built
-    live.
+    are returned for the caller's deletion gate. Bot and Discord system
+    records are ignored, exactly as when the log is built live; webhook
+    records are violations (they never count and are enforced).
 
     A record that is the message the checkpoint recorded for the number the
     sequence is waiting for is accepted even when only the author lock rejects

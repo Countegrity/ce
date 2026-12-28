@@ -33,6 +33,7 @@ from .ledger import (
     GAP_JUMP,
     NOT_A_COUNT,
     SAME_AUTHOR,
+    WEBHOOK,
     WRONG_NUMBER,
     Ledger,
     Record,
@@ -77,6 +78,8 @@ def violation_reason(verdict: Verdict) -> str:
         return "same author as the previous count"
     if verdict.kind == EXTRA_COMPONENTS:
         return "carries extra content"
+    if verdict.kind == WEBHOOK:
+        return "posted by a webhook"
     return verdict.kind
 
 
@@ -256,7 +259,9 @@ def replay_events(
             ):
                 continue
             verdict = ledger.ingest(record)
-            if verdict.is_violation:
+            # Enable validation ignores non-countable records (bots and
+            # webhooks): a webhook history must not refuse the channel.
+            if verdict.is_violation and record.is_countable:
                 return (f"a message posted while validating was {violation_reason(verdict)}", tip)
             tip = record.message_id
             if recorded is not None and verdict.number is not None:

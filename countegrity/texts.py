@@ -24,6 +24,7 @@ from .ledger import (
     GAP_JUMP,
     NOT_A_COUNT,
     SAME_AUTHOR,
+    WEBHOOK,
     WRONG_NUMBER,
     Record,
     Verdict,
@@ -56,6 +57,7 @@ _VIOLATION_GROUPS = {
     WRONG_NUMBER: ("wrong number", "wrong numbers"),
     SAME_AUTHOR: ("same-author count", "same-author counts"),
     EXTRA_COMPONENTS: ("count with extra content", "counts with extra content"),
+    WEBHOOK: ("webhook message", "webhook messages"),
 }
 
 # Live rejection notice per verdict kind; the number-mismatch kinds
@@ -64,6 +66,7 @@ _BREAK_REASON = {
     NOT_A_COUNT: "that message was not a count, so I deleted it",
     SAME_AUTHOR: "counts must alternate between people; you counted last time. Message deleted",
     EXTRA_COMPONENTS: "a count message can contain only the number. Message deleted",
+    WEBHOOK: "webhooks cannot count. Message deleted",
 }
 
 

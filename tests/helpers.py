@@ -113,11 +113,14 @@ async def seed(
     allow_same_before=0,
 ):
     """Replace the channel state wholesale (like enable plus manual tweaks)."""
+    entries = dict(ledger or {})
+    if last_message_id is None and isinstance(current, int) and current > 0:
+        last_message_id = entries.get(current, current)
     state = {
         "current": current,
         "last_author": last_author,
         "last_message_id": last_message_id,
-        "ledger": dict(ledger or {}),
+        "ledger": entries,
         "notice": notice,
         "last_full_scan": None,
         "allow_same_before": allow_same_before,
@@ -206,7 +209,11 @@ def scan_channel(channel, records):
         )
         for r in records
     ]
-    channel.history = MagicMock(return_value=async_iter(messages))
+    def history(*, limit=None, after=None, oldest_first=None):
+        after_id = after.id if after else None
+        return async_iter([m for m in messages if after_id is None or m.id > after_id])
+
+    channel.history = MagicMock(side_effect=history)
     channel.delete_messages = AsyncMock()
     return messages
 

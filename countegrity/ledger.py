@@ -42,6 +42,7 @@ __all__ = [
     "IGNORED",
     "NOT_A_COUNT",
     "SAME_AUTHOR",
+    "WEBHOOK",
     "WRONG_NUMBER",
     "Ledger",
     "Record",
@@ -106,9 +107,10 @@ ACCEPTED = "accepted"  # a valid count that advanced the sequence
 DUPLICATE = "duplicate"  # a number that was already counted
 EXTRA_COMPONENTS = "extra_components"  # right number/author, but carries extras
 GAP_JUMP = "gap_jump"  # number jumps over the expected one (missed counts)
-IGNORED = "ignored"  # bot, webhook or system message: never processed
+IGNORED = "ignored"  # bot or system message: never processed
 NOT_A_COUNT = "not_a_count"  # content is not a strict positive integer
 SAME_AUTHOR = "same_author"  # same user as the last accepted count
+WEBHOOK = "webhook"  # a webhook message: never a count, always enforced
 WRONG_NUMBER = "wrong_number"  # a number at or below current, never counted
 
 _VIOLATION_KINDS = frozenset(
@@ -118,6 +120,7 @@ _VIOLATION_KINDS = frozenset(
         GAP_JUMP,
         NOT_A_COUNT,
         SAME_AUTHOR,
+        WEBHOOK,
         WRONG_NUMBER,
     }
 )
@@ -234,7 +237,11 @@ class Ledger:
         Does not handle deletions or re-orders: callers feed records in
         chronological order; a whole-log replay does that from a log.
         """
-        if record.is_system or not record.is_countable:
+        if record.is_system:
+            return Verdict(IGNORED)
+        if record.webhook_id is not None:
+            return Verdict(WEBHOOK, expected=self.next_expected)
+        if not record.is_countable:
             return Verdict(IGNORED)
 
         number = parse_count(record.content)

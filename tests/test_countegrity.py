@@ -125,14 +125,17 @@ async def test_live_allows_same_author_up_to_the_limit(cc):
     assert state["ledger"] == {1: 1, 2: 2, 3: 3}
 
 
-async def test_live_bot_and_webhook_untouched(cc):
+async def test_live_bot_untouched_and_webhook_enforced(cc):
     cog, channel = cc
+    standup_notice(channel)
     bot_message = make_message(channel, "1", 100, 1, bot=True)
     webhook_message = make_message(channel, "2", 101, 2, webhook=9)
     await cog._handle_message(bot_message)
     await cog._handle_message(webhook_message)
     bot_message.delete.assert_not_awaited()
-    webhook_message.delete.assert_not_awaited()
+    webhook_message.delete.assert_awaited_once()
+    channel.send.assert_awaited_once()
+    assert "webhooks cannot count" in channel.send.await_args.args[0]
     state = await cog._get_state(channel)
     assert state["current"] == 0
 
@@ -142,7 +145,14 @@ async def test_live_blocks_all_messages_while_repair_pending(cc):
     # recent message, so every other message is deleted on arrival, and
     # nothing advances the ledger or arms a break notice
     cog, channel = cc
-    await seed_upto(cog, channel, 3, notice=make_delete_notice(900, 2))
+    await seed_upto(
+        cog,
+        channel,
+        3,
+        notice=make_delete_notice(
+            900, 2, known_good_message_id=1, known_good_author=100
+        ),
+    )
     valid = make_message(channel, "4", 101, 4)
     await cog._handle_message(valid)
     valid.delete.assert_awaited_once()  # counts are blocked, not accepted
@@ -414,8 +424,10 @@ async def test_sweep_deletes_leftover_violations(cc):
     await seed(cog, channel, current=1, ledger={1: 1})
     await cog._audit_channel(channel)
     # violation ids 2 ("lol") and 3 (unanchored gap) were bulk-deleted
-    channel.delete_messages.assert_awaited_once()
-    assert {m.id for m in channel.delete_messages.await_args.args[0]} == {2, 3}
+    deleted = {
+        m.id for call in channel.delete_messages.await_args_list for m in call.args[0]
+    }
+    assert deleted == {2, 3}
     state = await cog._get_state(channel)
     # 2 was never counted, so the derived sequence stops at 1
     assert state["current"] == 1
@@ -443,10 +455,14 @@ async def test_sweep_enforces_lock_past_the_limit(cc):
     # breach: the sequence simply pauses at 3.
     cog, channel = cc
     scan_channel(channel, [rec(1, "1", 100), rec(2, "2", 100), rec(3, "3", 100), rec(4, "4", 100)])
-    await seed(cog, channel, current=3, ledger={1: 1, 2: 2, 3: 3}, allow_same_before=3)
+    await seed(
+        cog, channel, current=3, last_author=100, ledger={1: 1, 2: 2, 3: 3}, allow_same_before=3
+    )
     await cog._audit_channel(channel)
-    channel.delete_messages.assert_awaited_once()
-    assert {m.id for m in channel.delete_messages.await_args.args[0]} == {4}
+    deleted = {
+        m.id for call in channel.delete_messages.await_args_list for m in call.args[0]
+    }
+    assert deleted == {4}
     state = await cog._get_state(channel)
     assert state["current"] == 3
     assert state["notice"] is None
@@ -496,7 +512,7 @@ async def test_sweep_hole_enforcement(cc, records, deleted):
     channel.send = AsyncMock(return_value=MagicMock(id=900, pin=AsyncMock(), edit=AsyncMock()))
     fetch_none(channel)
     await seed(cog, channel, current=3, ledger={1: 10, 2: 20, 3: 30})
-    await cog._audit_channel(channel)
+    await cog._audit_channel(channel, drain_pages=0)
     channel.send.assert_awaited_once()
     channel.send.return_value.pin.assert_not_awaited()
     if deleted:
@@ -591,7 +607,7 @@ async def test_sweep_tip_deletion_cleans_unrecorded_tail(cc):
     channel.send = AsyncMock(return_value=MagicMock(id=900, pin=AsyncMock(), edit=AsyncMock()))
     fetch_none(channel)
     await seed(cog, channel, current=3, ledger={1: 10, 2: 20, 3: 30})
-    await cog._audit_channel(channel)
+    await cog._audit_channel(channel, drain_pages=0)
     channel.delete_messages.assert_awaited_once()
     assert {m.id for m in channel.delete_messages.await_args.args[0]} == {50, 60}
     channel.send.assert_not_awaited()
@@ -656,19 +672,27 @@ async def test_truncated_sweep_still_respects_the_deletion_gate(cc):
 
 
 async def test_sweep_read_error_is_treated_as_truncation(cc):
-    # persisted 1..10 plus a stray "lol" (id 2); the history read dies after 4
-    # records. An error mid-read must behave like a truncated pass: clean
-    # unreferenced violations, but never raise a repair notice or move the
-    # checkpoint (a partial read must not be mistaken for a full one).
+    # persisted 1..10 plus a stray "lol" (id 1000, below the recorded span's
+    # tip); the history read dies after 4 records. An error mid-read must
+    # behave like a truncated pass: clean unreferenced violations, but never
+    # raise a repair notice or move the checkpoint (a partial read must not be
+    # mistaken for a full one).
     cog, channel = cc
     records = [
+        rec(1000, "lol", 101),
         rec(1101, "1", 100),
-        rec(2000, "lol", 101),
         rec(1103, "3", 100),
         rec(1104, "4", 101),
     ]
     messages = [make_message(channel, r.content, r.author_id, r.message_id) for r in records]
-    channel.history = MagicMock(return_value=failing_history(messages, error_after=4))
+
+    async def history(*, limit, after, oldest_first):
+        after_id = after.id if after else None
+        filtered = [m for m in messages if after_id is None or m.id > after_id]
+        async for message in failing_history(filtered, error_after=4):
+            yield message
+
+    channel.history = MagicMock(side_effect=history)
     channel.delete_messages = AsyncMock()
     fetch_none(channel)
     channel.send = AsyncMock(return_value=MagicMock(id=900, pin=AsyncMock()))
@@ -676,7 +700,7 @@ async def test_sweep_read_error_is_treated_as_truncation(cc):
     await cog._audit_channel(channel, read_pages=1)
     # the unreferenced "lol" was cleaned...
     channel.delete_messages.assert_awaited_once()
-    assert {m.id for m in channel.delete_messages.await_args.args[0]} == {2000}
+    assert {m.id for m in channel.delete_messages.await_args.args[0]} == {1000}
     # ...but no false breach: no notice, checkpoint untouched
     channel.send.assert_not_awaited()
     state = await cog._get_state(channel)
@@ -726,10 +750,10 @@ async def test_sweep_skips_fresh_sections(cc):
     real_history_channel(channel, [rec(1, "1", 100), rec(2, "2", 101)])
     await seed_upto(cog, channel, 2)
     await cog._audit_channel(channel)  # verifies the whole (one-section) log
-    assert channel.history.call_count == 1
+    assert channel.history.call_count == 2  # drain read + section read
     await cog._audit_channel(channel)
     # pass 2: one empty tail-drain read, and the fresh section is skipped
-    assert channel.history.call_count == 2
+    assert channel.history.call_count == 3
     state = await cog._get_state(channel)
     assert state["current"] == 2
     assert state["ledger"] == {1: 1, 2: 2}
@@ -752,7 +776,7 @@ async def test_sweep_skip_does_not_renew_freshness(cc, monkeypatch):
     stamp = state["audit"]["sections"]["0"]
     assert stamp == now.isoformat()
     await cog._audit_channel(channel)  # still fresh: skipped, not re-read
-    assert channel.history.call_count == 2  # drain read only, no section read
+    assert channel.history.call_count == 3  # drain reads only, no section read
     state = await cog._get_state(channel)
     # the skip must not have renewed the stamp: the window still expires on
     # the verification's schedule, so a fast rotation re-derives daily too
@@ -762,7 +786,7 @@ async def test_sweep_skip_does_not_renew_freshness(cc, monkeypatch):
     state["audit"]["sections"]["0"] = (now - timedelta(hours=25)).isoformat()
     await cog._save_state(channel, state)
     await cog._audit_channel(channel)
-    assert channel.history.call_count == 4  # drain read + expired section re-read
+    assert channel.history.call_count == 5  # drain read + expired section re-read
 
 
 async def test_sweep_reverifies_after_gateway_gap(cc):
@@ -772,11 +796,11 @@ async def test_sweep_reverifies_after_gateway_gap(cc):
     real_history_channel(channel, [rec(1, "1", 100), rec(2, "2", 101)])
     await seed_upto(cog, channel, 2)
     await cog._audit_channel(channel)
-    assert channel.history.call_count == 1
+    assert channel.history.call_count == 2  # drain read + section read
     cog._last_gap_ended_at = "2999-01-01T00:00:00+00:00"  # simulated outage
     await cog._audit_channel(channel)
     # stale again: the section is re-derived from scratch (drain + section read)
-    assert channel.history.call_count == 3
+    assert channel.history.call_count == 4
     state = await cog._get_state(channel)
     assert state["current"] == 2
     assert state["ledger"] == {1: 1, 2: 2}
@@ -790,9 +814,9 @@ async def test_sweep_reverifies_after_freshness_expiry(cc):
     real_history_channel(channel, [rec(1, "1", 100), rec(2, "2", 101)])
     await seed_upto(cog, channel, 2)
     await cog._audit_channel(channel)
-    assert channel.history.call_count == 1
+    assert channel.history.call_count == 2  # drain read + section read
     await cog._audit_channel(channel)
-    assert channel.history.call_count == 3  # drain read + expired section re-read
+    assert channel.history.call_count == 4  # drain read + expired section re-read
 
 
 async def test_gateway_gap_makes_everything_stale(cc):
@@ -802,11 +826,11 @@ async def test_gateway_gap_makes_everything_stale(cc):
     real_history_channel(channel, [rec(1, "1", 100), rec(2, "2", 101)])
     await seed_upto(cog, channel, 2)
     await cog._audit_channel(channel)
-    assert channel.history.call_count == 1
+    assert channel.history.call_count == 2  # drain read + section read
     await cog.on_gateway_disconnect()
     await cog.on_gateway_ready()  # either ready-ish event closes the gap
     await cog._audit_channel(channel)
-    assert channel.history.call_count == 3  # gap closed: the section is stale again
+    assert channel.history.call_count == 4  # gap closed: the section is stale again
 
 
 async def test_sweep_anchor_missing_raises_notice(cc):
@@ -1082,7 +1106,9 @@ async def test_sweep_replaces_a_notice_whose_anchor_is_gone(cc):
         channel,
         current=5,
         ledger={n: 10 * n for n in range(1, 6)},
-        notice=make_delete_notice(900, 4, known_good=3, known_good_message_id=30),
+        notice=make_delete_notice(
+            900, 4, known_good=3, known_good_message_id=30, known_good_author=100
+        ),
     )
     await cog._audit_channel(channel)
     state = await cog._get_state(channel)
@@ -1344,7 +1370,14 @@ async def test_catch_up_sweeps_stale_bot_messages(cc):
     ]
     scan_channel(channel, records)
     await seed_upto(
-        cog, channel, 3, last_author=100, last_message_id=3, notice=make_delete_notice(13, 4)
+        cog,
+        channel,
+        3,
+        last_author=100,
+        last_message_id=3,
+        notice=make_delete_notice(
+            13, 4, known_good_message_id=3, known_good_author=100
+        ),
     )
     await cog._catch_up(channel)
     channel.delete_messages.assert_awaited_once()
@@ -1397,7 +1430,14 @@ async def test_catch_up_skips_notice_while_repair_pending(cc):
     cog, channel = cc
     scan_channel(channel, [rec(4, "lol", 101)])
     await seed_upto(
-        cog, channel, 3, last_author=100, last_message_id=3, notice=make_delete_notice(900, 2)
+        cog,
+        channel,
+        3,
+        last_author=100,
+        last_message_id=3,
+        notice=make_delete_notice(
+            900, 2, known_good_message_id=1, known_good_author=100
+        ),
     )
     await cog._catch_up(channel)
     channel.delete_messages.assert_awaited_once()
@@ -1414,7 +1454,12 @@ async def test_repair_notice_keeps_most_recent_notice(cc):
     notice = standup_notice(channel, message_id=2)
     fetch_map(channel, {2: notice})
     recency_channel(channel, [rec(2, "2", 100)])
-    await seed_upto(cog, channel, 3, notice=make_delete_notice(2, 2))
+    await seed_upto(
+        cog,
+        channel,
+        3,
+        notice=make_delete_notice(2, 2, known_good_message_id=1, known_good_author=100),
+    )
     await cog._raise_notice(channel, missing_number=2, known_good=1, anchor_message_id=1)
     channel.send.assert_not_awaited()
     notice.delete.assert_not_awaited()
@@ -1435,7 +1480,14 @@ async def test_repair_notice_replaces_buried_notice(cc):
             rec(950, "hello", 100),
         ],
     )
-    await seed_upto(cog, channel, 3, notice=make_delete_notice(900, 2))
+    await seed_upto(
+        cog,
+        channel,
+        3,
+        notice=make_delete_notice(
+            900, 2, known_good_message_id=1, known_good_author=100
+        ),
+    )
     await cog._raise_notice(channel, missing_number=2, known_good=1, anchor_message_id=1)
     old_notice.delete.assert_awaited_once()  # the buried notice was removed
     channel.send.assert_awaited_once()  # a fresh notice was posted at the bottom
@@ -1505,7 +1557,11 @@ async def test_confirm_wipe_aborts_when_tail_cannot_be_read(config_fr):
 
 async def test_guild_channel_delete_prunes_state_and_bookkeeping(cc):
     cog, channel = cc
-    await seed(cog, channel, notice=make_delete_notice(900, 2))
+    await seed(
+        cog,
+        channel,
+        notice=make_delete_notice(900, 2, known_good_message_id=1, known_good_author=100),
+    )
     cog._set_live_notice(channel, MagicMock())
     cog._notice_views[900] = MagicMock()
     await cog.on_guild_channel_delete(channel)
@@ -1536,7 +1592,12 @@ async def test_red_delete_data_for_user_scrubs_author(cc):
     cog, channel = cc
     cog.bot.guilds = [channel.guild]
     await seed(
-        cog, channel, last_author=100, notice=make_delete_notice(1, 2, known_good_author=100)
+        cog,
+        channel,
+        last_author=100,
+        notice=make_delete_notice(
+            1, 2, known_good_message_id=1, known_good_author=100
+        ),
     )
     await cog.red_delete_data_for_user(requester="owner", user_id=100)
     state = await cog._get_state(channel)
@@ -1550,7 +1611,12 @@ async def test_red_get_data_for_user_exports_only_matching_channels(cc):
     cog.bot.guilds = [channel.guild, other_guild]
     await enable_channel(cog, other)
     await seed(
-        cog, channel, last_author=100, notice=make_delete_notice(1, 2, known_good_author=100)
+        cog,
+        channel,
+        last_author=100,
+        notice=make_delete_notice(
+            1, 2, known_good_message_id=1, known_good_author=100
+        ),
     )
     state = await cog._get_state(other)
     state["last_author"] = 200

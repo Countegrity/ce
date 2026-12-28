@@ -292,7 +292,9 @@ async def test_delete_notice_with_gone_anchor_and_transient_anchor_check_keeps_n
         return by_id[message_id]
 
     channel.fetch_message = AsyncMock(side_effect=fetch)
-    notice = make_delete_notice(900, 3, known_good=2, known_good_message_id=20)
+    notice = make_delete_notice(
+        900, 3, known_good=2, known_good_message_id=20, known_good_author=101
+    )
     await seed(
         cog,
         channel,

@@ -8,6 +8,7 @@ from countegrity.ledger import (
     IGNORED,
     NOT_A_COUNT,
     SAME_AUTHOR,
+    WEBHOOK,
     WRONG_NUMBER,
     Ledger,
     detect_holes,
@@ -183,11 +184,14 @@ def test_extra_components_only_when_number_is_right():
     assert verdict.kind == GAP_JUMP
 
 
-def test_bot_and_webhook_messages_ignored():
+def test_bot_ignored_and_webhook_is_a_violation():
     ledger = Ledger()
     assert ledger.ingest(rec(1, "1", 100, is_bot=True)).kind == IGNORED
-    assert ledger.ingest(rec(2, "2", 101, webhook_id=7)).kind == IGNORED
+    assert ledger.ingest(rec(2, "2", 101, webhook_id=7)).kind == WEBHOOK
+    assert ledger.ingest(rec(3, "2", 101, is_bot=True, webhook_id=7)).kind == WEBHOOK
+    assert ledger.ingest(rec(4, "2", 101, is_system=True, webhook_id=7)).kind == IGNORED
     assert ledger.current == 0  # untouched
+    assert ledger.entries == {}
 
 
 def test_non_number_is_not_a_count():
@@ -228,7 +232,9 @@ def test_verdict_is_violation_flag():
     assert ledger.ingest(rec(1, "1", 100)).is_violation is False
     assert ledger.ingest(rec(2, "lol", 101)).is_violation is True
     assert ledger.ingest(rec(3, "2", 100)).is_violation is True
-    assert ledger.ingest(rec(4, "2", 101, webhook_id=7)).is_violation is False
+    verdict = ledger.ingest(rec(4, "2", 101, webhook_id=7))
+    assert verdict.is_violation is True
+    assert verdict.kind == WEBHOOK
 
 
 # the sequence must start at 1
