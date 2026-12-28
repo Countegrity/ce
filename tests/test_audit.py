@@ -65,7 +65,7 @@ def test_next_section_clamps_when_the_ledger_shrank():
     assert (step.start, step.end) == (4, 4)
 
 
-def test_replay_section_from_channel_start_is_a_rebuild():
+def test_replay_section_from_channel_start_is_a_whole_log_replay():
     persisted = {}
     ledger, violations = replay_section(
         persisted,

@@ -11,8 +11,10 @@ longer pushed out by every new message.
 """
 
 import asyncio
+import contextlib
+from unittest.mock import AsyncMock, MagicMock
 
-from countegrity.countegrity import Countegrity
+from countegrity.countegrity import Countegrity, Tuning
 from tests.helpers import (
     clean_log,
     cog_with,
@@ -72,9 +74,9 @@ async def test_live_message_after_gateway_gap_is_not_deleted(config_fr, tmp_path
         assert channel.send.await_count == 0, "a false gap-jump notice was posted"
         state = await cog._get_state(channel)
         assert state["current"] == 23
-        assert state["ledger"]["21"] == log[20].message_id
-        assert state["ledger"]["22"] == log[21].message_id
-        assert state["ledger"]["23"] == live.id
+        assert state["ledger"][21] == log[20].message_id
+        assert state["ledger"][22] == log[21].message_id
+        assert state["ledger"][23] == live.id
         assert state["notice"] is None
 
 
@@ -95,15 +97,15 @@ async def test_resumed_gateway_folds_missed_tail_for_quiet_channel(config_fr, tm
 
         state = await _wait_for_current(cog, channel, 22)
         assert state["current"] == 22, "resuming did not fold the missed counts"
-        assert state["ledger"]["21"] == log[20].message_id
-        assert state["ledger"]["22"] == log[21].message_id
+        assert state["ledger"][21] == log[20].message_id
+        assert state["ledger"][22] == log[21].message_id
 
         live = make_message(channel, "23", 100 + (23 % 2), log[-1].message_id + 1)
         await cog.on_message_without_command(live)
         assert live.delete.await_count == 0
         state = await cog._get_state(channel)
         assert state["current"] == 23
-        assert state["ledger"]["23"] == live.id
+        assert state["ledger"][23] == live.id
 
 
 async def test_restart_before_audit_drain_accepts_next_live_count(config_fr, tmp_path):
@@ -127,7 +129,7 @@ async def test_restart_before_audit_drain_accepts_next_live_count(config_fr, tmp
         assert channel.send.await_count == 0, "a false gap-jump notice was posted"
         state = await restarted._get_state(channel)
         assert state["current"] == 23
-        assert state["ledger"]["23"] == live.id
+        assert state["ledger"][23] == live.id
         assert state["notice"] is None
     finally:
         await restarted.cog_unload()
@@ -150,6 +152,81 @@ async def test_genuine_gap_jump_is_still_deleted(config_fr, tmp_path):
         assert live.delete.await_count == 1, "a true gap jump was not deleted"
         state = await cog._get_state(channel)
         assert state["current"] == 20
+
+
+async def _ready_cog(config, tmp_path, channel, guild, *, tuning=None):
+    """A cog whose bot is already ready and resolves *channel*."""
+    bot = make_bot()
+    bot.guilds = [guild]
+    bot.get_channel = MagicMock(return_value=channel)
+    bot.cog_disabled_in_guild = AsyncMock(return_value=False)
+    bot.wait_until_ready = AsyncMock(return_value=None)  # ready before cog load
+    return Countegrity(bot, config=config, store_dir=tmp_path, tuning=tuning)
+
+
+async def _start_audit_loop(cog):
+    """Run the loop's startup work, parking it before the first audit pass.
+
+    Returns the event that releases the parked pass for teardown.
+    """
+    released = asyncio.Event()
+    reached_pass = asyncio.Event()
+
+    async def parked_pass():
+        reached_pass.set()
+        await released.wait()
+
+    cog._run_audit_pass = parked_pass
+    await cog.cog_load()
+    await reached_pass.wait()
+    return released
+
+
+async def _stop_ready_cog(cog, released):
+    released.set()
+    task = cog._audit_task
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    await cog.cog_unload()
+
+
+async def test_runtime_loaded_cog_arms_catch_up_after_ready(config_fr, tmp_path):
+    """A cog loaded after the bot is already ready (no on_ready/on_connect)
+    still arms a tail fold for its configured counting channels."""
+    channel, guild = make_channel()
+    cog = await _ready_cog(config_fr, tmp_path, channel, guild)
+    await enable_channel(cog, channel)
+    released = await _start_audit_loop(cog)
+    try:
+        pending = cog._catch_ups.get(channel.id)
+        assert pending is not None and not pending.done(), (
+            "the ready-start catch-up was not armed"
+        )
+    finally:
+        await _stop_ready_cog(cog, released)
+
+
+async def test_runtime_start_folds_missed_history_without_live_message(config_fr, tmp_path):
+    """The ready-start catch-up folds counts posted while the cog was not
+    loaded, with no live message arriving to trigger the GAP_JUMP fold."""
+    log = clean_log(22, base=_MID)
+    channel, guild = make_channel()
+    cog = await _ready_cog(
+        config_fr, tmp_path, channel, guild, tuning=Tuning(catch_up_debounce_seconds=0)
+    )
+    await enable_channel(cog, channel)
+    await _seed_checkpoint(cog, channel, log, 20)
+    real_history_channel(channel, log)
+    released = await _start_audit_loop(cog)
+    try:
+        state = await _wait_for_current(cog, channel, 22)
+        assert state["current"] == 22, "the ready-start catch-up did not fold missed counts"
+        assert state["ledger"][21] == log[20].message_id
+        assert state["ledger"][22] == log[21].message_id
+    finally:
+        await _stop_ready_cog(cog, released)
 
 
 async def test_debounced_catch_up_is_not_starved_by_new_messages(config_fr):

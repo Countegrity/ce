@@ -11,12 +11,10 @@ from countegrity.ledger import (
     WRONG_NUMBER,
     Ledger,
     detect_holes,
-    lowest_bit,
     mask_bits,
     mask_of_entries,
     mask_range,
     parse_count,
-    rebuild,
     run_is_dense,
 )
 from tests.helpers import rec
@@ -217,13 +215,6 @@ def test_same_author_limit_is_inclusive_at_the_boundary():
     assert ledger.ingest(rec(3, "3", 100)).kind == ACCEPTED  # exactly the limit
 
 
-def test_permissive_mode_allows_all_same_author():
-    ledger = Ledger(allow_same_before=None)
-    for message_id in (1, 2, 3, 4):
-        assert ledger.ingest(rec(message_id, str(message_id), 100)).kind == ACCEPTED
-    assert ledger.current == 4
-
-
 def test_default_author_lock_strict():
     # default (limit 0): the lock holds even when the same number would fit
     ledger = Ledger()
@@ -263,39 +254,30 @@ def test_first_count_missing_then_restored():
     assert ledger.ingest(rec(3, "2", 101)).kind == ACCEPTED
 
 
-# rebuild (whole-log evaluation) and idempotency
+# whole-log replay and idempotency
 
 
 def _healthy_records(n, start_author=100):
-    records = []
-    for i in range(1, n + 1):
-        records.append(rec(i, str(i), start_author + (i % 2)))
-    return records
+    return [
+        rec(i, str(i), start_author + (i % 2)) for i in range(1, n + 1)
+    ]
 
 
-def test_rebuild_derives_state_from_scratch():
+def test_replaying_a_log_is_idempotent():
     records = _healthy_records(50)
-    result = rebuild(records)
-    assert result.ledger.current == 50
-    assert len(result.accepted) == 50
-    assert result.violations == []
-    assert result.ledger.entries[42] == 42
-
-
-def test_rebuild_is_idempotent():
-    records = _healthy_records(20)
-    first = rebuild(records)
-    second = rebuild(records)
-    assert first.ledger.current == second.ledger.current
-    assert first.ledger.entries == second.ledger.entries
-    assert first.ledger.last_author == second.ledger.last_author
-
-
-def test_rebuild_skips_bots_and_webhooks():
-    records = _healthy_records(5) + [rec(6, "6", 999, webhook_id=1), rec(7, "7", 998, is_bot=True)]
-    result = rebuild(records)
-    assert result.ledger.current == 5
-    assert len(result.accepted) == 5
+    ledgers = []
+    for _ in range(2):
+        ledger = Ledger()
+        for record in records:
+            assert ledger.ingest(record).kind == ACCEPTED
+        ledgers.append(ledger)
+    first, second = ledgers
+    assert first.current == 50
+    assert first.entries[42] == 42
+    assert first.current == second.current
+    assert first.entries == second.entries
+    assert first.last_author == second.last_author
+    assert first.mask == second.mask
 
 
 def test_detect_holes_finds_deleted_mid_log_count():
@@ -317,35 +299,22 @@ def test_detect_holes_empty_when_consistent():
     assert detect_holes(persisted, dict(persisted)) == []
 
 
-def test_rebuild_from_one_only():
-    # rebuild always starts the sequence at 1: a log that begins higher
-    # derives no entries and flags every message as a violation
-    records = [rec(1, "57", 100), rec(2, "58", 101)]
-    result = rebuild(records)
-    assert result.ledger.entries == {}
-    assert [v.kind for _r, v in result.violations] == [GAP_JUMP, GAP_JUMP]
-    assert result.accepted == []
-
-
-def test_rebuild_respects_allow_same_before():
-    # one-person history with a limit at 3: repeats up to 3 re-derive as
-    # accepted, the repeat landing on 4 is a violation; strict (limit 0)
-    # flags the first repeat and then the sequence stalls (later numbers
-    # are gap jumps past the missing increment), and limit None accepts
-    # the whole log
+def test_replay_respects_allow_same_before():
+    # one-person history with a limit at 3: repeats up to 3 are accepted, the
+    # repeat landing on 4 is a violation; strict (limit 0) flags the first
+    # repeat and then the sequence stalls (later numbers are gap jumps past
+    # the missing increment)
     records = [rec(i, str(i), 100) for i in range(1, 5)]
-    strict = rebuild(records)
-    assert [v.kind for _r, v in strict.violations] == [SAME_AUTHOR, GAP_JUMP, GAP_JUMP]
-    assert strict.ledger.current == 1
-    assert strict.ledger.entries == {1: 1}
-    limited = rebuild(records, allow_same_before=3)
-    assert [v.kind for _r, v in limited.violations] == [SAME_AUTHOR]
-    assert limited.ledger.current == 3
-    assert limited.ledger.entries == {1: 1, 2: 2, 3: 3}
-    permissive = rebuild(records, allow_same_before=None)
-    assert permissive.violations == []
-    assert permissive.ledger.current == 4
-    assert permissive.ledger.entries == {1: 1, 2: 2, 3: 3, 4: 4}
+    strict = Ledger()
+    strict_kinds = [strict.ingest(r).kind for r in records]
+    assert strict_kinds == [ACCEPTED, SAME_AUTHOR, GAP_JUMP, GAP_JUMP]
+    assert strict.current == 1
+    assert strict.entries == {1: 1}
+    limited = Ledger(allow_same_before=3)
+    limited_kinds = [limited.ingest(r).kind for r in records]
+    assert limited_kinds == [ACCEPTED, ACCEPTED, ACCEPTED, SAME_AUTHOR]
+    assert limited.current == 3
+    assert limited.entries == {1: 1, 2: 2, 3: 3}
 
 
 # bitset helpers: the number set rides a big-int mask (dense by construction)
@@ -368,12 +337,6 @@ def test_mask_bits_ascending_and_empty():
     assert mask_bits(0) == []
     assert mask_bits(0b10110) == [1, 2, 4]  # 0b10110: bits 1, 2, 4
     assert mask_bits((1 << 1000) | 1) == [0, 1000]
-
-
-def test_lowest_bit_is_oldest_breach():
-    assert lowest_bit(0) is None
-    assert lowest_bit(0b10110) == 1
-    assert lowest_bit(1 << 42) == 42
 
 
 def test_ledger_mask_tracks_accepted_counts():

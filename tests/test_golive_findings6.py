@@ -100,9 +100,9 @@ async def test_lost_store_recovery_adopts_a_log_longer_than_the_cap(config_fr, t
         for _ in range(2):  # the recovery raises on the first pass
             await cog._audit_channel(channel, drain_pages=0, read_pages=50)
         state = await cog._get_state(channel)
-        assert cog._entries_of(state) == {n: _MID + n for n in range(1, N + 1)}, (
+        assert state["ledger"] == {n: _MID + n for n in range(1, N + 1)}, (
             f"the log holds {N} counts but one capped recovery read yields {_SIM_CAP}: "
-            f"the recovery adopted {len(cog._entries_of(state))} rows and returns 'retry "
+            f"the recovery adopted {len(state['ledger'])} rows and returns 'retry "
             "next pass' whenever the read truncates, so the checkpoint the log proves is "
             "never restored and the live path stays stood down"
         )
@@ -133,7 +133,7 @@ async def test_lost_store_recovery_reads_only_until_the_log_is_covered(config_fr
         reads = _capped_read(cog)
         await cog._audit_channel(channel, drain_pages=0, read_pages=50)
         state = await cog._get_state(channel)
-        assert cog._entries_of(state) == {n: _MID + n for n in range(1, N + 1)}
+        assert state["ledger"] == {n: _MID + n for n in range(1, N + 1)}
         assert [after for after in reads if after is None] == [None], (
             f"the recovery read the log from the start more than once ({reads!r}): each "
             "chunk must start after the previous chunk's last record, so a covered log "

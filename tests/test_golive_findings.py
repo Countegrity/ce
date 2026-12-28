@@ -1,4 +1,4 @@
-"""Open findings from the go-live audit of the valid 1671-count channel.
+"""Open findings from the audit of a production-sized counting channel.
 
 A second pass over the same channel (the first batch is pinned in
 ``tests/test_regressions.py``). Each test encodes the *desired* behaviour and

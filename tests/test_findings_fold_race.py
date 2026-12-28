@@ -85,7 +85,7 @@ async def test_live_message_already_in_cache_mid_fold_is_not_deleted(config_fr, 
         state = await cog._get_state(channel)
         assert state["current"] == 4
         assert state["last_message_id"] == live.id
-        assert state["ledger"] == {str(n): log[n - 1].message_id for n in range(1, 5)}
+        assert state["ledger"] == {n: log[n - 1].message_id for n in range(1, 5)}
         assert state["notice"] is None
         assert channel.id not in cog._repair_args
 
@@ -117,7 +117,7 @@ async def test_late_gateway_event_after_fold_saved_is_not_deleted(config_fr, tmp
         assert channel.send.await_count == 0, "a false break notice was posted"
         state = await cog._get_state(channel)
         assert state["current"] == 4
-        assert state["ledger"]["4"] == live.id
+        assert state["ledger"][4] == live.id
         assert state["notice"] is None
 
 
@@ -144,5 +144,5 @@ async def test_late_event_after_cancelled_fold_cache_ahead_is_not_deleted(config
         await cog._catch_up(channel)
         state = await cog._get_state(channel)
         assert state["current"] == 4
-        assert state["ledger"]["4"] == live.id
+        assert state["ledger"][4] == live.id
         assert state["notice"] is None

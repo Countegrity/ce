@@ -10,12 +10,9 @@ raised mid-read still refuses to stamp the section.
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
-import pytest
-
 from countegrity.countegrity import Tuning
 from tests.helpers import (
     clean_log,
-    cog_with,
     fetch_from_log,
     make_channel,
     make_message,
@@ -27,15 +24,9 @@ from tests.helpers import (
 
 
 @asynccontextmanager
-async def _counting_cog(config_fr, tmp_path, store_mode, tuning=None):
-    if store_mode:
-        async with store_cog(config_fr, tmp_path, tuning=tuning) as cog:
-            yield cog
-    else:
-        async with cog_with(config_fr, tuning=tuning) as cog:
-            cog._store_dir = None
-            assert not cog._store_mode()
-            yield cog
+async def _counting_cog(config_fr, tmp_path, tuning=None):
+    async with store_cog(config_fr, tmp_path, tuning=tuning) as cog:
+        yield cog
 
 
 async def _seed_log(cog, channel, log):
@@ -53,15 +44,14 @@ def _live_message(channel, number, *, base):
     return make_message(channel, str(number), 100 + (number % 2), base + number)
 
 
-@pytest.mark.parametrize("store_mode", [True, False], ids=["store", "config"])
 async def test_live_accept_mid_read_persists_verification_and_rotation(
-    config_fr, tmp_path, store_mode
+    config_fr, tmp_path
 ):
     """A count accepted while the section is re-derived is preserved and the
     walk/stamp/last_full_scan are still saved; the follow-up pass skips."""
     log = clean_log(20, base=1_000)
     channel, _guild = make_channel()
-    async with _counting_cog(config_fr, tmp_path, store_mode) as cog:
+    async with _counting_cog(config_fr, tmp_path) as cog:
         await _seed_log(cog, channel, log)
         real_history_channel(channel, log)
         live = _live_message(channel, 21, base=1_000)
@@ -85,8 +75,8 @@ async def test_live_accept_mid_read_persists_verification_and_rotation(
         assert state["current"] == 21
         assert state["last_message_id"] == 1021
         assert state["last_author"] == 101
-        assert state["ledger"]["20"] == 1020
-        assert state["ledger"]["21"] == 1021
+        assert state["ledger"][20] == 1020
+        assert state["ledger"][21] == 1021
         audit = state.get("audit") or {}
         assert audit["sections"].get("0"), "the sweep dropped the freshness stamp"
         assert audit["next_top"] == 0, "the walk did not advance past the section"
@@ -100,16 +90,15 @@ async def test_live_accept_mid_read_persists_verification_and_rotation(
         assert state["last_full_scan"] is not None
 
 
-@pytest.mark.parametrize("store_mode", [True, False], ids=["store", "config"])
 async def test_live_accepts_through_a_walk_still_complete_the_rotation(
-    config_fr, tmp_path, store_mode
+    config_fr, tmp_path
 ):
     """Live counts landing mid-read on both sections of a two-section rotation
     keep the walk moving and still stamp completion."""
     log = clean_log(10, base=1_000)
     channel, _guild = make_channel()
     tuning = replace(Tuning(), audit_section_size=5)
-    async with _counting_cog(config_fr, tmp_path, store_mode, tuning=tuning) as cog:
+    async with _counting_cog(config_fr, tmp_path, tuning=tuning) as cog:
         await _seed_log(cog, channel, log)
         real_history_channel(channel, log)
         fetch_from_log(channel, log)
@@ -142,22 +131,21 @@ async def test_live_accepts_through_a_walk_still_complete_the_rotation(
         assert len(accepted) == 2, "harness: the second section read never ran"
         state = await cog._get_state(channel)
         assert state["current"] == 12
-        assert state["ledger"]["11"] == 1011
-        assert state["ledger"]["12"] == 1012
+        assert state["ledger"][11] == 1011
+        assert state["ledger"][12] == 1012
         assert state["audit"]["next_top"] == 0
         assert state["audit"]["sections"].get("0")
         assert state["last_full_scan"] is not None
 
 
-@pytest.mark.parametrize("store_mode", [True, False], ids=["store", "config"])
 async def test_repair_notice_mid_read_still_prevents_stamping_after_a_live_accept(
-    config_fr, tmp_path, store_mode
+    config_fr, tmp_path
 ):
     """A freeze raised mid-read wins over the forward merge: the live count is
     kept, the notice survives, and nothing is stamped fresh over the freeze."""
     log = clean_log(20, base=1_000)
     channel, _guild = make_channel()
-    async with _counting_cog(config_fr, tmp_path, store_mode) as cog:
+    async with _counting_cog(config_fr, tmp_path) as cog:
         await _seed_log(cog, channel, log)
         real_history_channel(channel, log)
         standup_notice(channel, message_id=999)
@@ -187,22 +175,21 @@ async def test_repair_notice_mid_read_still_prevents_stamping_after_a_live_accep
         assert raised, "harness: the section read never ran"
         state = await cog._get_state(channel)
         assert state["current"] == 21
-        assert state["ledger"]["21"] == 1021
+        assert state["ledger"][21] == 1021
         assert state["notice"] is not None
         assert state["notice"]["missing_number"] == 10
         assert "0" not in ((state.get("audit") or {}).get("sections") or {})
         assert state["last_full_scan"] is None
 
 
-@pytest.mark.parametrize("store_mode", [True, False], ids=["store", "config"])
 async def test_checkpoint_rolled_back_mid_read_is_not_stamped(
-    config_fr, tmp_path, store_mode
+    config_fr, tmp_path
 ):
     """A backward checkpoint move during the read means the section is no
     longer provable: the sweep refuses to stamp or advance the walk."""
     log = clean_log(20, base=1_000)
     channel, _guild = make_channel()
-    async with _counting_cog(config_fr, tmp_path, store_mode) as cog:
+    async with _counting_cog(config_fr, tmp_path) as cog:
         await _seed_log(cog, channel, log)
         real_history_channel(channel, log)
         fetch_from_log(channel, log)

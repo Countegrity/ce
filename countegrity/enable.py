@@ -6,9 +6,8 @@ cap in a channel the cog then treats as a clean sequence from 1. A whole-log
 read of a long channel takes minutes, and it is not a snapshot, so the two pure
 pieces of that work live here (the Discord I/O stays in the cog):
 
-- :class:`LogValidator` streams the log into the two derivations an enable
-  compares (strict and permissive, mirroring the two
-  :func:`countegrity.ledger.rebuild` passes) while keeping only a bounded
+- :class:`LogValidator` streams the log into the derivation an enable adopts
+  (mirroring a whole-log replay through :class:`~countegrity.ledger.Ledger`) while keeping only a bounded
   sample of the violations plus their exact tallies, so a million-message log
   never materializes in memory.
 - :class:`PendingEnable` queues the live events (new messages, deletions and
@@ -24,7 +23,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -104,47 +103,33 @@ class ViolationSample(list):
 class LogValidator:
     """A streaming whole-log enable validation.
 
-    Mirrors one pass of ``rebuild(records, allow_same_before=...)`` (strict: the
-    author lock as configured) *and* one of
-    ``rebuild(records, allow_same_before=None)`` (permissive: the lock lifted)
-    over the same records, which is what an enable compares: a log that breaks
-    only the author lock is accepted with the lock frozen at its current count,
-    anything else is refused. Both derivations are fed every record, so the
-    result matches the whole-log rebuilds exactly without holding the log.
-    *allow_same_before* is the strict pass's lock limit (the enable uses the
-    default, 0: no checkpoint exists yet; the lost-checkpoint recovery passes
-    the stored limit so a lenient-bot log re-derives as it did live).
+    Mirrors one pass of a whole-log replay over the records, which is what an
+    enable adopts: every rule violation (including a same-author increment
+    above the limit) refuses the enable. Every countable record is fed the one
+    derivation, so the result matches a whole-log replay exactly without
+    holding the log. *allow_same_before* is the lock
+    limit (the enable uses the default, 0: no checkpoint exists yet; the
+    lost-checkpoint recovery passes the stored admin limit).
     *exclude_message_id* is a message read from the log but left out of the
-    derivations (the ``setchannel`` invocation itself, which sits in the target
+    derivation (the ``setchannel`` invocation itself, which sits in the target
     channel's history and is not a count); its position still advances the
     read tip so a later catch-up does not replay it as a violation.
-    *exclude_predicate* extends that exclusion to records recognized as earlier
-    invocations of the same command (a refused attempt's message stays in the
-    log, and a retry must not treat it as a non-count); excluded records still
-    advance the tip.
     """
 
     def __init__(
         self,
         *,
-        allow_same_before: Optional[int] = 0,
+        allow_same_before: int = 0,
         exclude_message_id: Optional[int] = None,
-        exclude_predicate: Optional[Callable[[Record], bool]] = None,
     ) -> None:
         self.strict = Ledger(allow_same_before=allow_same_before)
-        self.permissive = Ledger(allow_same_before=None)
         self.violations = ViolationSample()
         self.records = 0  # every record read, for the progress notice
         self.tip: Optional[int] = None  # the newest record read
-        self._strict_clean = True
         self._exclude_message_id = exclude_message_id
-        self._exclude_predicate = exclude_predicate
 
     def _excluded(self, record: Record) -> bool:
-        if record.message_id == self._exclude_message_id:
-            return True
-        predicate = self._exclude_predicate
-        return predicate is not None and bool(predicate(record))
+        return record.message_id == self._exclude_message_id
 
     def ingest(self, record: Record) -> None:
         """Feed one record, in log order."""
@@ -155,10 +140,8 @@ class LogValidator:
         if self._excluded(record):
             return  # an invoking command message: read, but never a count
         if not record.is_countable:
-            return  # never a count (rule 1): skip the derivations entirely
-        if self.strict.ingest(record).is_violation:
-            self._strict_clean = False
-        verdict = self.permissive.ingest(record)
+            return  # never a count (rule 1): skip the derivation entirely
+        verdict = self.strict.ingest(record)
         if verdict.is_violation:
             self.violations.add(record, verdict)
 
@@ -168,15 +151,9 @@ class LogValidator:
         return self.violations.total == 0
 
     @property
-    def auto_threshold(self) -> bool:
-        """Only the author lock breaks: the same-author history is kept."""
-        return not self._strict_clean
-
-    @property
     def ledger(self) -> Ledger:
-        """The derivation to adopt: strict, or the permissive one when only the
-        author lock broke (its count freezes the lock)."""
-        return self.strict if self._strict_clean else self.permissive
+        """The derivation to adopt: the strict ledger."""
+        return self.strict
 
 
 @dataclass
@@ -188,7 +165,6 @@ class EnableScan:
     ledger: Optional[Ledger] = None  # the derivation to adopt
     tip: Optional[int] = None  # the newest message the scan read
     violations: ViolationSample = field(default_factory=ViolationSample)
-    auto_threshold: bool = False
 
 
 @dataclass(frozen=True)

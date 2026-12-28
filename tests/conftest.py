@@ -21,9 +21,8 @@ async def cc(config_fr):
 
 @pytest.fixture
 async def store_cc(config_fr):
-    """A store-mode cog with counting enabled in a fresh channel (store mode via
-    the auto-detected Red data dir, as the rest of the suite)."""
+    """A cog with counting enabled in a fresh channel (id 1, guild 10)."""
     channel, _guild = make_channel()
     async with cog_with(config_fr) as cog:
-        assert cog._store_mode()
+        assert cog._store_for(channel)
         yield cog, channel

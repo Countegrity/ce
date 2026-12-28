@@ -74,7 +74,7 @@ async def test_audit_anchor_transient_fetch_proves_nothing(cc, error_factory):
     assert state["notice"] is None, "a transient anchor fetch raised a false repair notice"
     assert state["current"] == 4
     assert state["last_message_id"] == 40
-    assert state["ledger"] == {"1": 10, "2": 20, "3": 30, "4": 40}
+    assert state["ledger"] == {1: 10, 2: 20, 3: 30, 4: 40}
     assert state.get("audit") is None, "the sweep advanced or stamped on an unproven anchor"
     channel.send.assert_not_awaited()
     channel.delete_messages.assert_not_awaited()
@@ -220,7 +220,7 @@ async def test_edit_checks_treat_transient_fetch_as_unproven(cc):
     state.update(
         current=2,
         last_message_id=20,
-        ledger={"1": 10, "2": 20},
+        ledger={1: 10, 2: 20},
         notice=make_edit_notice(900, 2, offender_message_id=20, offender_id=101),
     )
     await cog._save_state(channel, state)

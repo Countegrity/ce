@@ -93,7 +93,7 @@ async def test_freeze_holds_during_proof_and_blocks_live_count(cc):
     assert state["notice"]["known_good"] == 2
     assert state["notice"]["known_good_message_id"] == 2
     assert state["current"] == 5
-    assert state["ledger"] == {str(i): i for i in range(1, 6)}
+    assert state["ledger"] == {i: i for i in range(1, 6)}
     assert cog._repair_args == {}
     assert cog._frozen(channel, state)  # the saved notice keeps the freeze
     channel.send.assert_awaited_once()
@@ -129,7 +129,7 @@ async def test_breach_healed_during_proof_posts_nothing_and_unfreezes(cc):
         await asyncio.wait_for(entered.wait(), timeout=1)
         healed = await cog._get_state(channel)
         healed["current"] = 2
-        healed["ledger"] = {"1": 1, "2": 2}  # the wipe resolved the hole
+        healed["ledger"] = {1: 1, 2: 2}  # the wipe resolved the hole
         await cog._save_state(channel, healed)
     finally:
         release.set()

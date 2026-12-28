@@ -127,7 +127,7 @@ async def test_cache_ahead_rows_reach_the_store_file(config_fr, tmp_path):
         await _lag_then_absorb(cog, channel, 20, (21, 22))
 
         state = await cog._get_state(channel)
-        rows = sorted(cog._entries_of(state))
+        rows = sorted(state["ledger"])
         in_file = sorted(_numbers_in_file(tmp_path, channel.id))
         assert in_file == rows, (
             f"the checkpoint claims count {state['current']} and records {len(rows)} rows, "
@@ -160,7 +160,7 @@ async def test_restart_after_a_lagging_absorb_keeps_the_ledger(config_fr, tmp_pa
     cog2 = Countegrity(make_bot(), config=config_fr, store_dir=tmp_path)
     try:
         state = await cog2._get_state(channel)
-        rows = sorted(cog2._entries_of(state))
+        rows = sorted(state["ledger"])
         assert rows == list(range(1, state["current"] + 1)), (
             f"after the restart the checkpoint says {state['current']} but records only "
             f"{rows[-4:]} (unproven={cog2._checkpoint_unproven(state)}): the store file "

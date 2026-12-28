@@ -1,6 +1,6 @@
 """Go-live findings, round four: an intact channel at production size.
 
-The channel this round describes is the one about to go live: it has counted
+The channel this round describes is a production-sized one: it has counted
 correctly from 1 to ~1671, integrity intact. Every finding here is therefore
 about *coverage* -- what the cog silently stops doing on a healthy channel --
 not about tamper handling, which rounds one to three cover.
@@ -61,8 +61,8 @@ def _log(counts, *, confirmations=False):
     """Counts 1..*counts*, at even message ids.
 
     ``confirmations=True`` adds one message after every count: a previous
-    counting bot acknowledging it (the legacy-bot shape, which also leaves the
-    log's newest message a non-count).
+    counting bot acknowledging it (the two-records-per-count shape, which also
+    leaves the log's newest message a non-count).
     """
     log = []
     for n in range(1, counts + 1):
@@ -90,8 +90,9 @@ async def _enable(cog, channel, log):
 
 async def test_sweep_finishes_a_rotation_on_a_log_past_the_record_cap(config_fr, tmp_path):
     """A channel whose log holds more records than one read budget: 1671 counts
-    with a legacy bot acknowledging each one (3342 records against a 3000-record
-    cap), standing in for any channel that has simply passed 3000 counts.
+    with a previous counting bot acknowledging each one (3342 records against a
+    3000-record cap), standing in for any channel that has simply passed 3000
+    counts.
 
     The top section's read runs from the channel start to the newest message
     and cannot stop at the span (there is no recorded count above the tip to

@@ -9,11 +9,8 @@ or the full scan fresh over the freeze.
 
 from contextlib import asynccontextmanager
 
-import pytest
-
 from tests.helpers import (
     clean_log,
-    cog_with,
     make_channel,
     real_history_channel,
     seed,
@@ -23,15 +20,9 @@ from tests.helpers import (
 
 
 @asynccontextmanager
-async def _counting_cog(config_fr, tmp_path, store_mode):
-    if store_mode:
-        async with store_cog(config_fr, tmp_path) as cog:
-            yield cog
-    else:
-        async with cog_with(config_fr) as cog:
-            cog._store_dir = None
-            assert not cog._store_mode()
-            yield cog
+async def _counting_cog(config_fr, tmp_path, tuning=None):
+    async with store_cog(config_fr, tmp_path, tuning=tuning) as cog:
+        yield cog
 
 
 async def _seed_log(cog, channel, log):
@@ -45,16 +36,15 @@ async def _seed_log(cog, channel, log):
     )
 
 
-@pytest.mark.parametrize("store_mode", [True, False], ids=["store", "config"])
 async def test_repair_notice_raised_mid_read_survives_the_sweep_save(
-    config_fr, tmp_path, store_mode
+    config_fr, tmp_path
 ):
     """A repair notice saved while the section read is in flight is not erased
     by the sweep's save, and the sweep does not stamp the section or the full
     scan over the freeze."""
     log = clean_log(20, base=1_000)
     channel, _guild = make_channel()
-    async with _counting_cog(config_fr, tmp_path, store_mode) as cog:
+    async with _counting_cog(config_fr, tmp_path) as cog:
         await _seed_log(cog, channel, log)
         real_history_channel(channel, log)
         standup_notice(channel, message_id=999)
@@ -93,19 +83,18 @@ async def test_repair_notice_raised_mid_read_survives_the_sweep_save(
             "the sweep recorded a full scan over a pending repair notice"
         )
         assert state["current"] == 20
-        assert state["ledger"]["10"] == log[9].message_id
+        assert state["ledger"][10] == log[9].message_id
 
 
-@pytest.mark.parametrize("store_mode", [True, False], ids=["store", "config"])
 async def test_allow_same_before_raised_mid_read_survives_the_sweep_save(
-    config_fr, tmp_path, store_mode
+    config_fr, tmp_path
 ):
     """An admin raising the author-lock limit while the section read is in
     flight keeps the raised value when the sweep merges and saves its own
     verification fields."""
     log = clean_log(20, base=1_000)
     channel, _guild = make_channel()
-    async with _counting_cog(config_fr, tmp_path, store_mode) as cog:
+    async with _counting_cog(config_fr, tmp_path) as cog:
         await _seed_log(cog, channel, log)
         real_history_channel(channel, log)
 

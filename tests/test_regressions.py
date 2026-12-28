@@ -1,4 +1,4 @@
-"""Regression tests from the go-live audit of a valid 1671-count channel.
+"""Regression tests from an audit of a production-sized counting channel.
 
 Each test encodes the *desired* behaviour and currently fails, so the red run
 is the bug report. The numbers match the audit findings.
@@ -64,11 +64,9 @@ from tests.helpers import (
 
 @pytest.fixture
 async def cc(config_fr):
-    """A store-mode cog with counting enabled in a fresh channel (as in the
-    rest of the suite; the auto-detected Red data dir makes it store mode)."""
+    """A cog with counting enabled in a fresh channel."""
     channel, _guild = make_channel()
     async with cog_with(config_fr) as cog:
-        assert cog._store_mode()
         await enable_channel(cog, channel)
         yield cog, channel
 
@@ -127,7 +125,6 @@ async def test_live_count_arriving_inside_a_fold_is_not_a_gap_jump(config_fr):
     channel, _guild = make_channel()
     real_history_channel(channel, log)
     async with cog_with(config_fr) as cog:
-        assert cog._store_mode()
         await enable_over_log(cog, channel, log)
         assert (await cog._get_state(channel))["current"] == 20
 
@@ -182,7 +179,6 @@ async def test_cancelled_fold_does_not_delete_the_next_count(config_fr):
     channel, _guild = make_channel()
     real_history_channel(channel, log)
     async with cog_with(config_fr) as cog:
-        assert cog._store_mode()
         await enable_over_log(cog, channel, log)
 
         log += [rec(1_000_000 + n, str(n), 100 + (n % 2)) for n in (21, 22)]

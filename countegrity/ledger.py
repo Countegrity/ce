@@ -17,10 +17,8 @@ Rules enforced:
 
 Rule 4 (the author lock) is conditional: ``allow_same_before`` sets the
 highest count for which a same-author increment is still accepted. Counts at
-or below it (historical increments, for example from a lenient bot) re-derive
-as accepted forever, which keeps whole-log scans idempotent; from
-``allow_same_before + 1`` on, counts must alternate. ``None`` lifts the lock
-entirely (permissive derivation).
+or below it re-derive as accepted forever, which keeps whole-log scans
+idempotent; from ``allow_same_before + 1`` on, counts must alternate.
 
 The sequence always starts at 1: the first accepted count must be ``"1"``,
 and any number that cannot continue the sequence from 1 is a violation. The
@@ -31,8 +29,8 @@ construction.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
@@ -46,11 +44,9 @@ __all__ = [
     "SAME_AUTHOR",
     "WRONG_NUMBER",
     "Ledger",
-    "RebuildResult",
     "Record",
     "Verdict",
     "detect_holes",
-    "lowest_bit",
     "mask_bits",
     "mask_of_entries",
     "mask_range",
@@ -103,13 +99,6 @@ def mask_bits(mask: int) -> list[int]:
         out.append(bit.bit_length() - 1)
         mask ^= bit
     return out
-
-
-def lowest_bit(mask: int) -> Optional[int]:
-    """The smallest set bit of *mask*, or ``None`` for 0."""
-    if not mask:
-        return None
-    return (mask & -mask).bit_length() - 1
 
 
 # Verdict kinds.
@@ -200,7 +189,7 @@ class Ledger:
     is the persisted checkpoint used for gap detection and for the repair
     commands. ``allow_same_before`` softens rule 4 (the author lock): a
     same-author increment is accepted for counts up to and including it,
-    which keeps historical bot-era counts re-derivable while the lock is
+    which keeps historical same-author counts re-derivable while the lock is
     enforced above it.
     """
 
@@ -209,7 +198,7 @@ class Ledger:
         current: Optional[int] = None,
         last_author: Optional[int] = None,
         entries: Optional[Mapping[int, int]] = None,
-        allow_same_before: Optional[int] = 0,
+        allow_same_before: int = 0,
         *,
         _adopt: bool = False,
     ) -> None:
@@ -243,7 +232,7 @@ class Ledger:
         """Classify one record and advance the state if it is a valid count.
 
         Does not handle deletions or re-orders: callers feed records in
-        chronological order; ``rebuild`` does that from a whole log.
+        chronological order; a whole-log replay does that from a log.
         """
         if record.is_system or not record.is_countable:
             return Verdict(IGNORED)
@@ -264,7 +253,7 @@ class Ledger:
         if (
             self.last_author is not None
             and record.author_id == self.last_author
-            and (self.allow_same_before is not None and number > self.allow_same_before)
+            and number > self.allow_same_before
         ):
             return Verdict(SAME_AUTHOR, number=number, expected=self.next_expected)
 
@@ -292,35 +281,6 @@ class Ledger:
         self.entries[number] = record.message_id
         if self._mask is not None:
             self._mask |= 1 << number
-
-
-@dataclass
-class RebuildResult:
-    """Outcome of evaluating a whole log from scratch."""
-
-    ledger: Ledger
-    accepted: list[Record] = field(default_factory=list)
-    violations: list[tuple[Record, Verdict]] = field(default_factory=list)
-
-
-def rebuild(records: Sequence[Record], *, allow_same_before: Optional[int] = 0) -> RebuildResult:
-    """Evaluate an ordered log from scratch (a full scan).
-
-    Deterministic and idempotent: replaying the same log always produces the
-    same ledger, so a scan can overwrite the checkpoint safely.
-    ``allow_same_before`` mirrors :class:`Ledger`: it keeps historical
-    same-author counts (at or below the limit) accepted, so a channel taken
-    over from a lenient bot re-derives consistently with its live state.
-    """
-    ledger = Ledger(allow_same_before=allow_same_before)
-    result = RebuildResult(ledger=ledger)
-    for record in records:
-        verdict = ledger.ingest(record)
-        if verdict.kind == ACCEPTED:
-            result.accepted.append(record)
-        elif verdict.is_violation:
-            result.violations.append((record, verdict))
-    return result
 
 
 def detect_holes(

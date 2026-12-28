@@ -20,7 +20,7 @@ from countegrity.enable import (
     PendingEvent,
     replay_events,
 )
-from countegrity.ledger import IGNORED, Ledger, rebuild
+from countegrity.ledger import ACCEPTED, IGNORED, Ledger
 from tests.helpers import (
     clean_log,
     cog_with,
@@ -79,16 +79,18 @@ def test_ledger_ignores_system_records():
     assert ledger.current == 1
     assert ledger.entries == {1: 3}
 
-    result = rebuild(
-        [
+    replay = Ledger()
+    verdicts = [
+        replay.ingest(record).kind
+        for record in [
             rec(1, "1", 100),
             rec(2, "", 4242, is_system=True),
             rec(3, "2", 101),
         ]
-    )
-    assert result.ledger.current == 2
-    assert result.ledger.entries == {1: 1, 2: 3}
-    assert result.violations == []
+    ]
+    assert verdicts == [ACCEPTED, IGNORED, ACCEPTED]
+    assert replay.current == 2
+    assert replay.entries == {1: 1, 2: 3}
 
 
 def test_log_validator_ignores_system_records_and_keeps_the_tip_on_a_count():
@@ -167,7 +169,7 @@ async def test_setchannel_enables_a_clean_log_containing_system_messages(config_
         assert state is not None, f"enable refused a clean log: {final_reply(ctx)!r}"
         assert "Counting enabled" in final_reply(ctx)
         assert state["current"] == 3
-        assert state["ledger"] == {"1": 110, "2": 120, "3": 140}
+        assert state["ledger"] == {1: 110, 2: 120, 3: 140}
         assert state["last_message_id"] == 140  # the trailing system message is no tip
 
 
@@ -246,7 +248,7 @@ async def test_sweep_ignores_system_messages_and_keeps_the_tip_on_a_count(cc):
     channel.send.assert_not_awaited()
     state = await cog._get_state(channel)
     assert state["current"] == 2
-    assert state["ledger"] == {"1": 10, "2": 30}
+    assert state["ledger"] == {1: 10, 2: 30}
     assert state["last_message_id"] == 30  # not the system message at 40
     assert state["notice"] is None
 

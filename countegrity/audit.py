@@ -8,7 +8,7 @@ and every section is re-derived independently: the messages that belong to it
 are replayed against the persisted ledger *prefix* (everything the checkpoint
 recorded below the section), which makes a section verify deterministically
 and idempotently -- replaying the same messages always yields the same
-derived entries, exactly like a whole-log rebuild but without re-reading
+derived entries, exactly like a whole-log replay but without re-reading
 anything older than the section.
 
 Correctness rests on the prefix being exact, which holds because:
@@ -151,14 +151,14 @@ def replay_section(
     records: Sequence[Record],
     *,
     last_author: Optional[int],
-    allow_same_before: Optional[int] = 0,
+    allow_same_before: int = 0,
 ) -> tuple[Ledger, list[tuple[Record, Verdict]]]:
     """Re-derive numbers [start..end] by replaying *records* after the prefix.
 
     The prefix is the persisted ledger up to ``start - 1`` -- its count, last
     author and entries are the replay's starting state -- so the section is
     verified in isolation *and* idempotently (replaying the same messages
-    always yields the same derived ledger, like a whole-log rebuild, because
+    always yields the same derived ledger, like a whole-log replay, because
     only the section's own messages and the immutable prefix are consulted).
 
     Records are expected oldest-first, the order discord's history returns.

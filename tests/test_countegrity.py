@@ -15,12 +15,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from discord.ext import commands
+from discord.ext.commands.view import StringView
 
 import countegrity
 from countegrity.countegrity import Countegrity, Tuning, WipeConfirmationView
 from countegrity.ledger import (
     GAP_JUMP,
     NOT_A_COUNT,
+    SAME_AUTHOR,
 )
 from tests.helpers import (
     ctx_for,
@@ -78,7 +81,7 @@ async def test_live_accepts_sequence_and_persists(cc):
     assert state["current"] == 2
     assert state["last_author"] == 101
     assert state["last_message_id"] == 2
-    assert state["ledger"] == {"1": 1, "2": 2}
+    assert state["ledger"] == {1: 1, 2: 2}
 
 
 @pytest.mark.parametrize(
@@ -119,7 +122,7 @@ async def test_live_allows_same_author_up_to_the_limit(cc):
     state = await cog._get_state(channel)
     assert state["current"] == 3
     assert state["last_author"] == 100
-    assert state["ledger"] == {"1": 1, "2": 2, "3": 3}
+    assert state["ledger"] == {1: 1, 2: 2, 3: 3}
 
 
 async def test_live_bot_and_webhook_untouched(cc):
@@ -262,6 +265,79 @@ async def test_live_notice_cleared_by_valid_count_cancels_timer(cc):
     assert pending.done()  # timer retired early when the standalone clear fired
 
 
+async def test_live_notice_replacement_deletes_previous(cc):
+    # past the cooldown a fresh notice replaces the standing one: the old
+    # message is deleted and the bookkeeping belongs to the new message
+    cog, channel = cc
+    cog.tuning = replace(
+        cog.tuning, live_notice_cooldown_seconds=0.0, bot_message_ttl_seconds=0.0
+    )
+    first = make_message(channel, "one", author_id=999, message_id=999, bot=True)
+    second = make_message(channel, "two", author_id=999, message_id=1000, bot=True)
+    channel.send = AsyncMock(side_effect=[first, second])
+    await cog._post_live_notice(channel, "one")
+    old_task = cog._notice_cleanup_tasks[channel.id]
+    await cog._post_live_notice(channel, "two")
+    assert channel.send.await_count == 2
+    first.delete.assert_awaited_once()
+    assert cog._live_notice(channel) is second
+    new_task = cog._notice_cleanup_tasks[channel.id]
+    assert new_task is not old_task
+    await asyncio.sleep(0)
+    assert old_task.done()  # retired rather than left to fire against the new notice
+    await new_task
+    second.delete.assert_awaited_once()
+    assert cog._live_notices == {}
+    assert cog._notice_cleanup_tasks == {}
+
+
+async def test_live_notice_within_cooldown_edits_in_place(cc):
+    cog, channel = cc
+    notice = standup_notice(channel)
+    await cog._post_live_notice(channel, "one")
+    await cog._post_live_notice(channel, "two")
+    channel.send.assert_awaited_once()
+    notice.edit.assert_awaited_once()
+    notice.delete.assert_not_awaited()
+    assert cog._live_notice(channel) is notice
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        discord.Forbidden(MagicMock(status=403), "missing access"),
+        discord.HTTPException(MagicMock(status=500), "server error"),
+    ],
+)
+async def test_live_notice_failed_replacement_keeps_previous(cc, error):
+    cog, channel = cc
+    cog.tuning = replace(cog.tuning, live_notice_cooldown_seconds=0.0)
+    first = make_message(channel, "one", author_id=999, message_id=999, bot=True)
+    channel.send = AsyncMock(return_value=first)
+    await cog._post_live_notice(channel, "one")
+    channel.send = AsyncMock(side_effect=error)
+    await cog._post_live_notice(channel, "two")
+    first.delete.assert_not_awaited()
+    assert cog._live_notice(channel) is first
+    assert channel.id in cog._notice_cleanup_tasks
+
+
+async def test_live_notice_replacement_ignores_missing_previous(cc):
+    cog, channel = cc
+    cog.tuning = replace(cog.tuning, live_notice_cooldown_seconds=0.0)
+    first = make_message(channel, "one", author_id=999, message_id=999, bot=True)
+    second = make_message(channel, "two", author_id=999, message_id=1000, bot=True)
+    first.delete = AsyncMock(
+        side_effect=discord.NotFound(MagicMock(status=404), "unknown message")
+    )
+    channel.send = AsyncMock(side_effect=[first, second])
+    await cog._post_live_notice(channel, "one")
+    await cog._post_live_notice(channel, "two")
+    first.delete.assert_awaited_once()
+    assert cog._live_notice(channel) is second
+    assert channel.id in cog._notice_cleanup_tasks
+
+
 def test_wipe_view_custom_id_is_stable():
     view = WipeConfirmationView(cog=MagicMock())
     assert view.children[0].custom_id == "countegrity:wipe"
@@ -310,8 +386,8 @@ def test_missing_permissions_empty_when_allowed():
 
 # sweep: the sectioned whole-log audit (tail fold + rolling rotation)
 
-# The sweep is the replacement for the old daily whole-log scan: the log is
-# re-derived in bounded numeric sections (AUDIT_SECTION_SIZE counts each),
+# The sweep re-derives the whole log in bounded numeric sections
+# (AUDIT_SECTION_SIZE counts each),
 # newest first, on a rolling daily rotation. Each section replays against the
 # checkpoint prefix, so it verifies in isolation and idempotently; the tests
 # below drive `_audit_channel` (a full pass) on channels small enough to fit
@@ -328,7 +404,7 @@ async def test_sweep_persists_derived_state(cc):
     assert state["current"] == 5
     assert state["last_author"] == 101
     assert state["last_message_id"] == 5
-    assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 4, "5": 5}
+    assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
     assert state["last_full_scan"] is not None  # one section covered the rotation
 
 
@@ -357,7 +433,7 @@ async def test_sweep_respects_same_author_limit(cc):
     channel.delete_messages.assert_not_awaited()  # counts stay
     state = await cog._get_state(channel)
     assert state["current"] == 3
-    assert state["ledger"] == {"1": 1, "2": 2, "3": 3}
+    assert state["ledger"] == {1: 1, 2: 2, 3: 3}
     assert state["allow_same_before"] == 3
 
 
@@ -383,7 +459,7 @@ async def test_sweep_passes_snowflakes_to_delete_messages(cc):
     The real discord.py channel.delete_messages builds ``[m.id for m in
     messages]``; passing the plain message ids used to raise
     ``AttributeError: 'int' object has no attribute 'id'`` and abort the whole
-    daily pass. The cog must hand it Snowflakes (discord.Object).
+    sweep. The cog must hand it Snowflakes (discord.Object).
     """
     cog, channel = cc
 
@@ -457,7 +533,7 @@ async def test_sweep_deletes_edited_tip_and_rolls_back(cc):
     state = await cog._get_state(channel)
     assert state["notice"] is None  # the transient notice is not a repair
     assert state["current"] == 3  # rolled back
-    assert state["ledger"] == {"1": 10, "2": 20, "3": 30}
+    assert state["ledger"] == {1: 10, 2: 20, 3: 30}
 
 
 async def test_sweep_edited_mid_count_stays_a_notice(cc):
@@ -493,7 +569,7 @@ async def test_sweep_rolls_back_deleted_tip(cc):
     state = await cog._get_state(channel)
     assert state["current"] == 3
     assert state["last_author"] == 100
-    assert state["ledger"] == {"1": 10, "2": 20, "3": 30}
+    assert state["ledger"] == {1: 10, 2: 20, 3: 30}
     assert state["notice"] is None
     assert state["last_full_scan"] is not None
 
@@ -521,7 +597,7 @@ async def test_sweep_tip_deletion_cleans_unrecorded_tail(cc):
     channel.send.assert_not_awaited()
     state = await cog._get_state(channel)
     assert state["current"] == 2
-    assert state["ledger"] == {"1": 10, "2": 20}
+    assert state["ledger"] == {1: 10, 2: 20}
     assert state["notice"] is None
 
 
@@ -545,7 +621,7 @@ async def test_sweep_sweeps_stale_bot_messages(cc):
     assert {m.id for m in channel.delete_messages.await_args.args[0]} == {2}
     state = await cog._get_state(channel)
     assert state["current"] == 2  # the sweep never disturbs the sequence/counts
-    assert state["ledger"] == {"1": 1, "2": 3}
+    assert state["ledger"] == {1: 1, 2: 3}
 
 
 async def test_truncated_sweep_touches_nothing(cc):
@@ -639,7 +715,7 @@ async def test_sweep_walks_newest_first_and_rotates(cc):
     await cog._audit_channel(channel)
     state = await cog._get_state(channel)
     assert state["last_full_scan"] is not None
-    assert state["ledger"] == {"1": 10, "2": 20, "3": 30, "4": 40}
+    assert state["ledger"] == {1: 10, 2: 20, 3: 30, 4: 40}
 
 
 async def test_sweep_skips_fresh_sections(cc):
@@ -656,7 +732,7 @@ async def test_sweep_skips_fresh_sections(cc):
     assert channel.history.call_count == 2
     state = await cog._get_state(channel)
     assert state["current"] == 2
-    assert state["ledger"] == {"1": 1, "2": 2}
+    assert state["ledger"] == {1: 1, 2: 2}
 
 
 async def test_sweep_skip_does_not_renew_freshness(cc, monkeypatch):
@@ -703,7 +779,7 @@ async def test_sweep_reverifies_after_gateway_gap(cc):
     assert channel.history.call_count == 3
     state = await cog._get_state(channel)
     assert state["current"] == 2
-    assert state["ledger"] == {"1": 1, "2": 2}
+    assert state["ledger"] == {1: 1, 2: 2}
 
 
 async def test_sweep_reverifies_after_freshness_expiry(cc):
@@ -756,8 +832,8 @@ async def test_sweep_anchor_missing_raises_notice(cc):
 
 async def test_drain_folds_quiet_offline_backlog(cc):
     # the audit pass drains the tail even when no new message armed a
-    # catch-up (the old daily pass only caught up traffic while the channel
-    # stayed short enough to read in one pass): the ledger folds the gap
+    # catch-up, so the ledger folds the offline gap in bounded pages without
+    # waiting for traffic
     cog, channel = cc
     real_history_channel(
         channel,
@@ -768,7 +844,7 @@ async def test_drain_folds_quiet_offline_backlog(cc):
     state = await cog._get_state(channel)
     assert state["current"] == 5
     assert state["last_message_id"] == 5
-    assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 4, "5": 5}
+    assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
 
 
 async def test_drain_folds_in_bounded_pages(cc):
@@ -786,8 +862,8 @@ async def test_drain_folds_in_bounded_pages(cc):
     state = await cog._get_state(channel)
     assert state["current"] == 253
     assert state["last_message_id"] == 253
-    assert state["ledger"]["253"] == 253
-    assert state["ledger"]["1"] == 1
+    assert state["ledger"][253] == 253
+    assert state["ledger"][1] == 1
 
 
 async def test_sweep_verifies_section_exactly_filling_the_read_cap(config_fr):
@@ -820,7 +896,7 @@ async def test_sweep_verifies_section_exactly_filling_the_read_cap(config_fr):
         await cog._audit_channel(channel, read_pages=1)
         state = await cog._get_state(channel)
         assert state["last_full_scan"] is not None
-        assert state["ledger"] == {str(i): 1000 + i for i in range(1, 201)}
+        assert state["ledger"] == {i: 1000 + i for i in range(1, 201)}
 
 
 async def test_sweep_verifies_a_span_holding_extra_traffic(config_fr):
@@ -848,7 +924,7 @@ async def test_sweep_verifies_a_span_holding_extra_traffic(config_fr):
         state = await cog._get_state(channel)
         assert state["audit"]["next_top"] == 0  # the span verified: rotation done
         assert state["last_full_scan"] is not None
-        assert state["ledger"] == {str(i): 2000 + i for i in range(1, 101)}
+        assert state["ledger"] == {i: 2000 + i for i in range(1, 101)}
 
 
 async def test_sweep_stays_parked_when_the_tail_overflows_the_cap(config_fr):
@@ -1029,35 +1105,31 @@ async def test_enable_derives_existing_sequence(cc):
     scan, state = await enable_scan(cog, channel)
     assert scan.ok and scan.reason is None
     assert list(scan.violations) == []
-    assert scan.auto_threshold is False
     assert state["current"] == 3
-    assert state["ledger"] == {"1": 1, "2": 3, "3": 4}
+    assert state["ledger"] == {1: 1, 2: 3, 3: 4}
     assert state["last_message_id"] == 4
-    assert state["allow_same_before"] == 0  # clean log: the lock stays strict
+    assert state["allow_same_before"] == 0  # the lock is strict by default
     channel.delete_messages.assert_not_awaited()
 
 
-async def test_enable_preserves_same_author_history(cc):
-    # bot-era channel: the same person counted 1-3. The only rule-breaks are
-    # historical same-author increments, so the enable succeeds and freezes
-    # the author-lock point at the current count.
+async def test_enable_refuses_same_author_history(cc):
+    # same-author history is no longer adopted: the repeat is a violation and
+    # refuses the enable, deleting nothing
     cog, channel = cc
     scan_channel(channel, [rec(1, "1", 100), rec(2, "2", 100), rec(3, "3", 100)])
     scan, state = await enable_scan(cog, channel)
-    assert scan.ok and scan.reason is None
-    assert list(scan.violations) == []
-    assert scan.auto_threshold is True
-    assert state["current"] == 3
-    assert state["ledger"] == {"1": 1, "2": 2, "3": 3}
-    assert state["allow_same_before"] == 3  # lock enforced from 4 on
+    assert not scan.ok and scan.reason is not None
+    assert state is None
+    kinds = [v.kind for _r, v in scan.violations]
+    assert SAME_AUTHOR in kinds
     channel.delete_messages.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
     ("records", "reason_part", "kinds"),
     [
-        # same-author history plus chatter: refused even with the lock dropped
-        ([(1, "1", 100), (2, "2", 100), (3, "lol", 101)], None, [NOT_A_COUNT]),
+        # same-author history plus chatter: the repeat is refused too
+        ([(1, "1", 100), (2, "2", 100), (3, "lol", 101)], None, [SAME_AUTHOR, NOT_A_COUNT]),
         # same-author increment plus a missing count (5 without 4)
         ([(1, "1", 100), (2, "2", 100), (3, "5", 101)], "clean count sequence from 1", None),
         # a channel resuming at 57 has no counts below it
@@ -1077,7 +1149,6 @@ async def test_enable_refusals(cc, records, reason_part, kinds):
     scan, state = await enable_scan(cog, channel)
     assert not scan.ok
     assert state is None
-    assert scan.auto_threshold is False
     if reason_part is not None:
         assert reason_part in scan.reason
     if kinds is not None:
@@ -1206,7 +1277,7 @@ async def test_catch_up_reconciles_after_offline_period(cc):
     state = await cog._get_state(channel)
     assert state["current"] == 6
     assert state["last_message_id"] == 6
-    assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6}
+    assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}
 
 
 @pytest.mark.parametrize(
@@ -1214,7 +1285,7 @@ async def test_catch_up_reconciles_after_offline_period(cc):
     [
         # same person counted 4-6 while the bot was offline; the limit at 10
         # keeps all of them accepted and persisted
-        ([(4, 100), (5, 100), (6, 100)], 10, None, 6, {"4": 4, "5": 5, "6": 6}),
+        ([(4, 100), (5, 100), (6, 100)], 10, None, 6, {4: 4, 5: 5, 6: 6}),
         # limit 3: a repeat landing on 4 is cleaned like any other break,
         # with the checkpoint left at 3
         ([(4, 100)], 3, {4}, 3, {}),
@@ -1232,7 +1303,7 @@ async def test_catch_up_same_author_limit(cc, data, limit, deleted, current, ext
         channel.delete_messages.assert_not_awaited()
     state = await cog._get_state(channel)
     assert state["current"] == current
-    assert state["ledger"] == {**{"1": 1, "2": 2, "3": 3}, **extra}
+    assert state["ledger"] == {**{1: 1, 2: 2, 3: 3}, **extra}
 
 
 async def test_catch_up_passes_snowflake_to_history(cc):
@@ -1253,7 +1324,7 @@ async def test_catch_up_passes_snowflake_to_history(cc):
     state = await cog._get_state(channel)
     assert state["current"] == 6
     assert state["last_message_id"] == 6
-    assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6}
+    assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}
 
 
 async def test_catch_up_sweeps_stale_bot_messages(cc):
@@ -1280,7 +1351,7 @@ async def test_catch_up_sweeps_stale_bot_messages(cc):
     assert {m.id for m in channel.delete_messages.await_args.args[0]} == {11}
     state = await cog._get_state(channel)
     assert state["current"] == 4  # the count still lands, the sweep is separate
-    assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 4}
+    assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 4}
 
 
 async def test_catch_up_posts_notice_mentioning_a_single_offender(cc):
@@ -1406,7 +1477,7 @@ async def test_confirm_wipe_truncates_and_resumes(config_fr, kind):
         assert state["current"] == 3
         assert state["last_author"] == 101
         assert state["notice"] is None
-        assert state["ledger"] == {"1": 1, "2": 2, "3": 3}
+        assert state["ledger"] == {1: 1, 2: 2, 3: 3}
         interaction.followup.send.assert_awaited_once()
         assert "resumes at 4" in interaction.followup.send.await_args.args[0]
 
@@ -1591,17 +1662,44 @@ async def test_allowsame_notice_deleted_after_ttl(cc):
     assert cog._notice_cleanup_tasks == {}
 
 
-async def test_allowsame_bare_number_still_sets_the_limit(cc):
-    # a bare number (not documented) keeps working as `before N`
+async def test_allowsame_bare_number_is_rejected_by_parser(cc):
+    # the documented CLI has no bare-number form; "5" must not parse as a limit
+    cog, channel = cc
+    ctx = await ctx_for(channel)
+    ctx.view = StringView("5")
+    with pytest.raises(commands.BadArgument):
+        await cog.count_allowsame._parse_arguments(ctx)
+
+
+@pytest.mark.parametrize(
+    ("text", "keyword", "limit"),
+    [
+        ("", None, None),
+        ("before 5", "before", 5),
+        ("off", "off", None),
+        ("before", "before", None),
+        ("off 5", "off", 5),
+    ],
+)
+async def test_allowsame_argument_parsing(cc, text, keyword, limit):
+    cog, channel = cc
+    ctx = await ctx_for(channel)
+    ctx.view = StringView(text)
+    await cog.count_allowsame._parse_arguments(ctx)
+    assert ctx.args[1:] == [keyword, limit]
+
+
+async def test_allowsame_stray_limit_does_not_set_the_limit(cc):
+    # direct callback call with a limit but no keyword must not set the limit
     cog, channel = cc
     notice = standup_notice(channel)
     ctx = await ctx_for(channel)
     await seed(cog, channel, current=3, allow_same_before=3)
     await cog.count_allowsame.callback(cog, ctx, None, 5)
     text = channel.send.await_args.args[0]
-    assert "allowed up to count 5" in text
+    assert "Use `before <count>` or `off`" in text
     state = await cog._get_state(channel)
-    assert state["allow_same_before"] == 5
+    assert state["allow_same_before"] == 3
 
 
 async def test_allowsame_off_zeros_the_limit(cc):
@@ -1723,7 +1821,7 @@ async def test_edit_event_on_tip_deletes_and_rolls_back(cc):
     state = await cog._get_state(channel)
     assert state["current"] == 4
     assert state["last_author"] == 101  # re-derived from the new tip's message
-    assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 4}
+    assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 4}
     assert state["notice"] is None  # only the transient notice, no repair
     # the count lands normally again, by a different person
     next_count = make_message(channel, "5", 103, 6)
@@ -1761,7 +1859,7 @@ async def test_edit_event_on_tip_with_pending_notice_auto_enforces(cc):
     state = await cog._get_state(channel)
     assert state["notice"] is None
     assert state["current"] == 4
-    assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 4}
+    assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 4}
 
 
 @pytest.mark.parametrize(
@@ -1976,7 +2074,7 @@ async def test_queued_breach_dropped_once_repaired(cc):
     task = cog._repair_notices[channel.id]
     state = await cog._get_state(channel)
     state["current"] = 2
-    state["ledger"] = {"1": 1, "2": 2}  # the wipe resolved the hole while queued
+    state["ledger"] = {1: 1, 2: 2}  # the wipe resolved the hole while queued
     await cog._save_state(channel, state)
     await task
     channel.send.assert_not_awaited()
@@ -1986,17 +2084,12 @@ async def test_queued_breach_dropped_once_repaired(cc):
 # corrupted checkpoint state: never crash a listener, let the scan heal it
 
 
-def test_entries_of_drops_corrupt_rows():
-    cog = Countegrity(make_bot())
-    assert cog._entries_of({"ledger": {"1": 1, "2": "junk", "3": None}}) == {1: 1}
-
-
 async def test_live_handler_survives_unreadable_checkpoint(cc):
     # an unparseable stored checkpoint (an int cast that would raise) must not
     # crash the live handler: the message is left alone and the next daily
     # scan re-derives the ledger from the channel log
     cog, channel = cc
-    await seed(cog, channel, current="abc", ledger={"1": 1})
+    await seed(cog, channel, current="abc", ledger={1: 1})
     message = make_message(channel, "2", 101, 2)
     await cog._handle_message(message)  # must not raise
     message.delete.assert_not_awaited()
@@ -2004,12 +2097,13 @@ async def test_live_handler_survives_unreadable_checkpoint(cc):
     assert state["current"] == "abc"  # untouched, awaiting the next scan
 
 
-async def test_delete_event_survives_corrupt_ledger_row(cc):
-    # One poisoned ledger row is dropped; the intact rows still protect their
-    # counts against storms and notices (a mid-log deletion still repairs).
-    # The dropped row was count 2's, so the notice cannot anchor on it: the
-    # live path proves the last intact count from the log (count 1 here) and
-    # announces the hole right above it, which an admin can actually confirm.
+async def test_delete_event_survives_a_lost_ledger_row(cc):
+    # A ledger missing one row (a corrupted store is re-derived; this is the
+    # missing-row shape) still protects its recorded counts against storms and
+    # notices (a mid-log deletion still repairs). The missing row was count
+    # 2's, so the notice cannot anchor on it: the live path proves the last
+    # intact count from the log (count 1 here) and announces the hole right
+    # above it, which an admin can actually confirm.
     cog, channel = cc
     cog.tuning = replace(cog.tuning, repair_notice_debounce_seconds=0.0)
     cog.bot.get_channel = MagicMock(return_value=channel)
@@ -2017,7 +2111,7 @@ async def test_delete_event_survives_corrupt_ledger_row(cc):
     notice = standup_notice(channel)
     fetch_none(channel)
     real_history_channel(channel, [rec(1, "1", 100), rec(4, "4", 100)])
-    await seed(cog, channel, current=4, ledger={1: 1, 2: "junk", 3: 3, 4: 4})
+    await seed(cog, channel, current=4, ledger={1: 1, 3: 3, 4: 4})
     await cog.on_raw_message_delete(payload(channel.id, 3))  # a mid-log row
     task = cog._repair_notices[channel.id]
     await task
@@ -2040,34 +2134,3 @@ async def test_guild_channel_delete_drops_queued_breach(cc):
     await cog.on_guild_channel_delete(channel)
     assert cog._repair_args == {}
     assert cog._repair_notices == {}
-
-
-async def test_unproven_checkpoint_rebuilds_in_config_mode(config_fr, monkeypatch):
-    # Config-ledger fallback (unset-up Red): a sparse ledger (its rows were
-    # lost) is re-derived from the log exactly like the store-backed case
-    def _no_data_dir(_cog):
-        raise RuntimeError("no cog data dir")
-
-    monkeypatch.setattr(countegrity.countegrity.data_manager, "cog_data_path", _no_data_dir)
-    channel, _guild = make_channel()
-    cog = Countegrity(
-        make_bot(), config=config_fr, tuning=Tuning(audit_section_size=2, audit_read_pages=50)
-    )
-    assert not cog._store_mode()
-    try:
-        await seed(
-            cog,
-            channel,
-            current=6,
-            last_author=100,
-            last_message_id=6,
-            ledger={1: 1, 2: 2, 3: 3},  # 4-6 lost, tip row included
-        )
-        real_history_channel(channel, [rec(100 + i, str(i), 100 + (i % 2)) for i in range(1, 7)])
-        assert cog._checkpoint_unproven(await cog._get_state(channel))
-        await cog._audit_channel(channel, drain_pages=0, read_pages=50)
-        state = await cog._get_state(channel)
-        assert state["current"] == 6
-        assert state["ledger"] == {str(i): 100 + i for i in range(1, 7)}
-    finally:
-        await cog.cog_unload()

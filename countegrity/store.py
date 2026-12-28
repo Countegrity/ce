@@ -18,7 +18,7 @@ same time); readers see only the consistent in-memory cache.
 Layout: ``b"CGST"`` magic, then 16-byte little-endian ``(number, message id)``
 records. Numbers are dense ``1..N`` in production, so record *k* lives at
 offset ``4 + k * 16`` and a suffix trim is a single ``ftruncate``; a sparse
-state (a seeded or migrated ledger), a mid replacement, or a file whose
+state (an adopted ledger with gaps), a mid replacement, or a file whose
 record count disagrees with the cache rewrites the file instead.
 
 The in-memory cache also carries the number set as a big-int bitset (see
@@ -104,30 +104,6 @@ class LedgerStore:
         async with self._ready():
             pass
 
-    async def append(self, number: int, mid: int) -> None:
-        """Record one accepted count (hot path: a single 16-byte write)."""
-        async with self._ready():
-            self._append_record(number, mid)
-
-    async def trim_after(self, number: int) -> None:
-        """Drop everything above *number* (wipe / tip-rollback: a suffix trim)."""
-        async with self._ready():
-            if self.max_number <= number:
-                return
-            if self._dense and self._file_shape_matches():
-                os.ftruncate(self._fd, _HEADER_BYTES + number * _RECORD.size)
-            else:
-                kept = {n: m for n, m in self.entries.items() if n <= number}
-                self._rewrite(kept)
-            removals = [n for n in self.entries if n > number]
-            for n in removals:
-                self._forget(n)
-
-    async def replace_all(self, entries: dict[int, int]) -> None:
-        """Wholesale replace (enable, seed, migration); rewrites the file."""
-        async with self._ready():
-            self._apply_replace(entries)
-
     async def sync(
         self,
         entries: dict[int, int],
@@ -140,10 +116,10 @@ class LedgerStore:
         *mask_hint* is the caller's already-known number-set mask (the hot
         path maintains it), so change detection is O(1). *trust_mask* asserts
         the caller's structural guarantee that kept ``(number, mid)`` pairs
-        are unchanged (the cog's int-keyed ledger views), letting the common
+        are unchanged (the live store-cache path), letting the common
         consistent case skip even the O(N) fingerprint verification; callers
-        that hand the store string-keyed rows (wipes, seeds, migration) leave
-        it off so the fingerprint catches a mid change. The deltas realized
+        that hand over copied or re-derived rows (wipes, sweeps, recoveries)
+        leave it off so the fingerprint catches a mid change. The deltas realized
         without a full repack, in order:
 
         - an empty store -> a single wholesale write,
@@ -321,18 +297,6 @@ class LedgerStore:
             self._ensure_magic()
             return b""
         return data
-
-    def _append_record(self, number: int, mid: int) -> None:
-        if number in self.entries or self._file_lags:
-            # Neither can stay append-shaped: a mid replacement would keep the
-            # stale on-disk row while a count-based trim cuts into the wrong
-            # record, and an append to a lagging file would not sit at the
-            # number's slot. Repack the cache instead.
-            self.entries[number] = mid
-            self._rewrite(self.entries)
-            self._adopt(self.entries)
-            return
-        self._append_new_record(number, mid)
 
     def _append_new_record(self, number: int, mid: int) -> None:
         """Append one record at the file's end; *number* must be unrecorded.

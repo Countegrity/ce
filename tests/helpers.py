@@ -117,7 +117,7 @@ async def seed(
         "current": current,
         "last_author": last_author,
         "last_message_id": last_message_id,
-        "ledger": {str(n): mid for n, mid in (ledger or {}).items()},
+        "ledger": dict(ledger or {}),
         "notice": notice,
         "last_full_scan": None,
         "allow_same_before": allow_same_before,

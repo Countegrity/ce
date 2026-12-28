@@ -6,6 +6,8 @@ which the plain suite only reaches through ``_get_state``.
 """
 
 import os
+
+import pytest
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,6 +15,7 @@ import countegrity.countegrity as cog_module
 from countegrity.countegrity import Countegrity, Tuning
 from countegrity.store import _RECORD, LedgerStore
 from tests.helpers import (
+    ctx_for,
     real_history_channel,
     scan_channel,
     enable_channel,
@@ -92,74 +95,11 @@ async def test_restart_reloads_ledger_from_the_store(config_fr, tmp_path):
     try:
         state = await cog2._get_state(channel)
         assert state["current"] == 2
-        assert state["ledger"] == {"1": 1, "2": 2}
+        assert state["ledger"] == {1: 1, 2: 2}
         raw = await raw_config(cog2, channel)
         assert "ledger" not in raw
     finally:
         await cog2.cog_unload()
-
-
-async def test_legacy_config_ledger_migrates_on_first_touch(config_fr, tmp_path):
-    """An upgrade from the Config-ledger era: the stored JSON still carries the
-    ledger; the first touch moves it into the store and immediately drops the
-    field from Config — the shrink is unconditional, not deferred to the next
-    traffic-driven save."""
-    channel, _guild = make_channel()
-    async with store_cog(config_fr, tmp_path) as cog:
-        # simulate an old install: full state incl. ledger, no store file yet
-        legacy = {
-            "current": 2,
-            "last_author": 101,
-            "last_message_id": 2,
-            "ledger": {"1": 10, "2": 20},
-            "notice": None,
-            "last_full_scan": None,
-            "allow_same_before": 0,
-        }
-        await cog.config.guild(channel.guild).channels.set_raw(str(channel.id), value=legacy)
-
-        state = await cog._get_state(channel)  # first touch migrates
-        assert state["ledger"] == {"1": 10, "2": 20}
-        store = cog._store_for(channel)
-        assert store.entries == {1: 10, 2: 20}
-        # the migration writes the stripped scalars back immediately: Config
-        # no longer carries the ledger even though no traffic has happened
-        raw = await raw_config(cog, channel)
-        assert "ledger" not in raw
-        assert raw["current"] == 2
-        assert raw["last_author"] == 101
-
-        # a live count continues from the migrated ledger; Config stays small
-        await cog._handle_message(make_message(channel, "3", 100, 3))
-        raw = await raw_config(cog, channel)
-        assert "ledger" not in raw
-        assert store.entries == {1: 10, 2: 20, 3: 3}
-
-
-async def test_legacy_config_ledger_migrates_via_fast_path(config_fr, tmp_path):
-    """The live fast view (the path real traffic hits) also strips the legacy
-    ledger from Config on first touch, so a channel that goes quiet right after
-    the upgrade doesn't keep the dead JSON."""
-    channel, _guild = make_channel()
-    async with store_cog(config_fr, tmp_path) as cog:
-        legacy = {
-            "current": 2,
-            "last_author": 101,
-            "last_message_id": 2,
-            "ledger": {"1": 10, "2": 20},
-            "notice": None,
-            "last_full_scan": None,
-            "allow_same_before": 0,
-        }
-        await cog.config.guild(channel.guild).channels.set_raw(str(channel.id), value=legacy)
-
-        fast = await cog._get_state_fast(channel)  # live path migrates
-        assert fast["ledger"] == {1: 10, 2: 20}
-        assert cog._store_for(channel).entries == {1: 10, 2: 20}
-        # still no traffic, yet Config already dropped the field
-        raw = await raw_config(cog, channel)
-        assert "ledger" not in raw
-        assert raw["current"] == 2
 
 
 async def test_tip_rollback_trims_the_store(config_fr, tmp_path):
@@ -182,15 +122,15 @@ async def test_tip_rollback_trims_the_store(config_fr, tmp_path):
 
 
 async def test_wipe_trim_is_a_suffix_ftruncate(config_fr, tmp_path):
-    """The admin wipe keeps only the prefix: syncing the filtered ledger from
-    Config-shaped string keys trims the store to the intact count."""
+    """The admin wipe keeps only the prefix: syncing the filtered ledger
+    trims the store to the intact count."""
     channel, _guild = make_channel()
     async with store_cog(config_fr, tmp_path) as cog:
         await enable_channel(cog, channel)
         await seed(cog, channel, current=4, last_author=101, ledger={1: 1, 2: 2, 3: 3, 4: 4})
         state = await cog._get_state(channel)
-        # the wipe's own shape: string-keyed rows filtered to the intact prefix
-        state["ledger"] = {str(n): mid for n, mid in cog._entries_of(state).items() if n <= 2}
+        # the wipe's own shape: a derived copy filtered to the intact prefix
+        state["ledger"] = {n: mid for n, mid in state["ledger"].items() if n <= 2}
 
         await cog._save_state(channel, state)
         path = _store_path_for(tmp_path, channel.id)
@@ -203,23 +143,24 @@ async def test_removechannel_deletes_the_store(config_fr, tmp_path):
     async with store_cog(config_fr, tmp_path) as cog:
         await enable_channel(cog, channel)
         await cog._handle_message(make_message(channel, "1", 100, 1))
-        ctx = MagicMock(channel=channel)
-        ctx.send = AsyncMock()
+        ctx = await ctx_for(channel)
         await cog.count_removechannel.callback(cog, ctx)
+        ctx.message.delete.assert_awaited_once()
         assert not _store_path_for(tmp_path, channel.id).exists()
         assert channel.id not in cog._stores
 
 
 async def test_get_state_views_differ_by_design(config_fr, tmp_path):
-    """The public view is Config-era (string keys); the fast live view is the
-    store cache by reference (int keys, O(1))."""
+    """The non-fast view is an int-keyed copy; the fast live view is the
+    store cache by reference (O(1))."""
     channel, _guild = make_channel()
     async with store_cog(config_fr, tmp_path) as cog:
         await enable_channel(cog, channel)
         await cog._handle_message(make_message(channel, "1", 100, 1))
 
         view = await cog._get_state(channel)
-        assert view["ledger"] == {"1": 1}
+        assert view["ledger"] == {1: 1}
+        assert view["ledger"] is not cog._store_for(channel).entries
         fast = await cog._get_state_fast(channel)
         assert fast["ledger"] == {1: 1}
         assert fast["_mask"] == 0b10
@@ -228,27 +169,16 @@ async def test_get_state_views_differ_by_design(config_fr, tmp_path):
         assert fast["ledger"] is cog._store_for(channel).entries
 
 
-async def test_config_fallback_without_a_red_data_dir(config_fr, tmp_path, monkeypatch):
-    """Without a usable Red data path the cog falls back to the Config-ledger
-    mode and stores the mapping exactly as before (string keys in Config)."""
+def test_missing_red_data_dir_fails_loudly(config_fr, monkeypatch):
+    """A missing Red data dir must fail construction, never fall back to
+    storing the ledger in Config."""
 
     def _raise(*a, **kw):
         raise RuntimeError("no data instance in this environment")
 
     monkeypatch.setattr(cog_module.data_manager, "cog_data_path", _raise)
-    bot = make_bot()
-    cog = Countegrity(bot, config=config_fr)
-    try:
-        assert cog._store_dir is None
-        channel, _guild = make_channel()
-        await enable_channel(cog, channel)
-        await cog._handle_message(make_message(channel, "1", 100, 1))
-        raw = await raw_config(cog, channel)
-        assert "ledger" in raw
-        assert raw["ledger"] == {"1": 1}
-        assert cog._stores == {}
-    finally:
-        await cog.cog_unload()
+    with pytest.raises(RuntimeError):
+        Countegrity(make_bot(), config=config_fr)
 
 
 async def test_sweep_verify_does_not_rewrite_a_consistent_store(config_fr, tmp_path):
@@ -303,7 +233,7 @@ async def test_sweep_repairs_a_message_id_the_log_no_longer_proves(config_fr, tm
         store = cog._store_for(channel)
         assert store.entries == {1: 10, 2: 25, 3: 30}
         state = await cog._get_state(channel)
-        assert state["ledger"] == {"1": 10, "2": 25, "3": 30}
+        assert state["ledger"] == {1: 10, 2: 25, 3: 30}
         # the repair is durable, not just cached
         reloaded = LedgerStore(store.path)
         await reloaded.ensure_loaded()
@@ -338,7 +268,7 @@ async def test_fold_skips_history_when_the_store_cache_is_already_ahead(config_f
         state = await cog._get_state(channel)
         assert state["current"] == 4
         assert state["last_message_id"] == 4
-        assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 4}
+        assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 4}
         # the absorb folded the accept from the cache; its probe cost exactly
         # the one read the old history fold would have spent on the stale tail
         assert channel.history.call_count == 1
@@ -401,7 +331,7 @@ async def test_fold_absorb_folds_one_page_past_the_cache_tip(config_fr, tmp_path
         state = await cog._get_state(channel)
         assert state["current"] == 6
         assert state["last_message_id"] == 6
-        assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6}
+        assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}
         # the drain's next fold finds nothing newer: no extra read is spent
         more = await cog._fold_tail(channel, await cog._get_state_fast(channel), page_cap=5)
         assert more is False
@@ -438,7 +368,7 @@ async def test_fold_absorb_reports_truncation_past_the_cache_tip(config_fr, tmp_
         assert more is False
         state = await cog._get_state(channel)
         assert state["current"] == 105
-        assert state["ledger"]["105"] == 105
+        assert state["ledger"][105] == 105
 
 
 async def test_drain_absorb_folds_past_cache_tip_in_one_pass(config_fr, tmp_path):
@@ -463,7 +393,7 @@ async def test_drain_absorb_folds_past_cache_tip_in_one_pass(config_fr, tmp_path
         state = await cog._get_state(channel)
         assert state["current"] == 6  # the drain reached the true tip
         assert state["last_message_id"] == 106
-        assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 104, "5": 105, "6": 106}
+        assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 104, 5: 105, 6: 106}
         # one probe page, then the drain stopped (nothing newer remains)
         assert channel.history.call_count == 1
         # the next pass finds nothing to do: no absorb, no read past the tip
@@ -492,7 +422,7 @@ async def test_fold_only_absorbs_still_consistent_counts(config_fr, tmp_path):
         # the sparse cache was NOT trusted: 4-6 re-derive from the log
         # (5's mid is the log's real one; 4 and 6 are absent from the cache)
         assert state["current"] == 6
-        assert state["ledger"] == {"1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6}
+        assert state["ledger"] == {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}
 
 
 # ------------------------------------------------------------------ #
@@ -526,7 +456,7 @@ async def _lost_store(config_fr, tmp_path, records, *, current, section_size=2):
 
 def _counts(*numbers):
     """Records for `numbers` with alternating authors (message id = 100 + n)."""
-    return [rec(100 + n, str(n), 100 + (i % 2)) for i, n in enumerate(numbers)]
+    return [rec(100 + n, str(n), 100 + (n % 2)) for n in numbers]
 
 
 async def test_lost_store_rebuilds_the_ledger_from_the_log(config_fr, tmp_path):
@@ -538,7 +468,7 @@ async def test_lost_store_rebuilds_the_ledger_from_the_log(config_fr, tmp_path):
         await cog._audit_channel(channel, drain_pages=0, read_pages=50)
         state = await cog._get_state(channel)
         assert state["current"] == 6
-        assert cog._entries_of(state) == {n: 100 + n for n in range(1, 7)}
+        assert state["ledger"] == {n: 100 + n for n in range(1, 7)}
         assert state["last_message_id"] == 106
         assert state["notice"] is None
         assert channel.delete_messages.await_count == 0
@@ -556,7 +486,7 @@ async def test_lost_store_rebuild_never_deletes(config_fr, tmp_path):
         await cog._audit_channel(channel, drain_pages=0, read_pages=50)
         state = await cog._get_state(channel)
         assert state["current"] == 6
-        assert len(cog._entries_of(state)) == 6
+        assert len(state["ledger"]) == 6
         assert channel.delete_messages.await_count == 0
     finally:
         await cog.cog_unload()
@@ -570,7 +500,7 @@ async def test_lost_store_with_a_deleted_tip_rolls_back(config_fr, tmp_path):
         await cog._audit_channel(channel, drain_pages=0, read_pages=50)
         state = await cog._get_state(channel)
         assert state["current"] == 5
-        assert cog._entries_of(state) == {n: 100 + n for n in range(1, 6)}
+        assert state["ledger"] == {n: 100 + n for n in range(1, 6)}
         assert state["notice"] is None
         assert channel.delete_messages.await_count == 0
     finally:
@@ -618,7 +548,7 @@ async def test_truncated_store_rebuilds_from_the_log(config_fr, tmp_path):
         await cog2._audit_channel(channel, drain_pages=0, read_pages=50)
         state = await cog2._get_state(channel)
         assert state["current"] == 6
-        assert cog2._entries_of(state) == {n: 100 + n for n in range(1, 7)}
+        assert state["ledger"] == {n: 100 + n for n in range(1, 7)}
         assert channel.delete_messages.await_count == 0
     finally:
         await cog2.cog_unload()

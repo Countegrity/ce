@@ -188,7 +188,7 @@ async def test_lost_store_recovery_is_not_fooled_by_a_stray_number(config_fr):
             "and confirming that notice would delete every real count above it"
         )
         assert int(state["current"]) == 10
-        assert len(cog._entries_of(state)) == 10, (
+        assert len(state["ledger"]) == 10, (
             "the re-derived rows were not adopted, so the live path stays stood down "
             "on a channel the log proves"
         )
@@ -259,7 +259,7 @@ async def test_single_delete_of_the_tip_is_handled_on_arrival(store_cc):
     state = await cog._get_state(channel)
     assert state["notice"] is None
     assert int(state["current"]) == 19
-    assert len(cog._entries_of(state)) == 19
+    assert len(state["ledger"]) == 19
 
 
 # --------------------------------------------------------------------------- #

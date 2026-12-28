@@ -35,9 +35,9 @@ the bug report:
 
 The rate-limit budget that round four's ``span_top`` change trades for coverage
 was measured at production tuning and is a cost property, not a bug, so it is
-deliberately not pinned here: a 1671-count channel (and the legacy-bot shape
-with two records per count) re-derives the whole log in ~18 history requests per
-day, paced by ``history_page_sleep_seconds``.
+deliberately not pinned here: a 1671-count channel (and the
+two-records-per-count shape) re-derives the whole log in ~18 history requests
+per day, paced by ``history_page_sleep_seconds``.
 
 The live path is driven directly (as the rest of this suite does) rather than
 through the listener, so the assertions are about the state the handlers leave
@@ -116,7 +116,6 @@ async def test_gone_cache_tip_is_not_advanced_over_by_the_live_path(config_fr):
     at the tip, which then surfaces only as a truncation notice."""
     channel, _guild = make_channel()
     async with cog_with(config_fr) as cog:
-        assert cog._store_mode()
         await enable_over_log(cog, channel, clean_log(20, base=_MID_BASE))
         assert (await cog._get_state(channel))["current"] == 20
 

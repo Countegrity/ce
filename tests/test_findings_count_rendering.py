@@ -103,10 +103,11 @@ async def test_next_count_token_in_deleted_message_notice_parses(cc):
 
 async def test_status_replies_bare_count_tokens_and_humanized_quantities(cc):
     cog, channel = cc
+    standup_notice(channel)
     await seed_upto(cog, channel, 2048)
     ctx = await ctx_for(channel)
     await cog.count_status.callback(cog, ctx)
-    text = ctx.send.await_args.args[0]
+    text = channel.send.await_args.args[0]
     assert "Current count: 2048" in text
     assert "Next expected: 2049" in text
     assert "Counts recorded: 2,048" in text
