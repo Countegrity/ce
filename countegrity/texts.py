@@ -32,6 +32,8 @@ from .ledger import (
 )
 
 __all__ = [
+    "allow_intro_started_text",
+    "allow_intro_status_text",
     "break_notice_text",
     "broken_log_reason",
     "catch_up_notice_text",
@@ -325,6 +327,28 @@ def enable_refusal_text(
             f"... and {total - len(violations)} more rule-breaking messages in the channel log."
         )
     return "\n".join(lines)
+
+
+def allow_intro_status_text(enabled: bool) -> str:
+    """Describe the intro-message allowance for its current setting."""
+    if enabled:
+        return (
+            "Intro messages are allowed before count 1: non-count messages posted "
+            "before the first count are ignored. Count 1 must still be the first "
+            "count, and every message after it is enforced as usual."
+        )
+    return (
+        "Intro messages are not allowed: non-count messages posted before count 1 "
+        "are treated as violations."
+    )
+
+
+def allow_intro_started_text(channel: discord.TextChannel, current: int) -> str:
+    """The refusal to change intro messages once counting has started."""
+    return (
+        f"{channel.mention} has already started counting at "
+        f"{format_count(current)}; intro messages can only be allowed before count 1."
+    )
 
 
 def same_author_status_text(limit: int) -> str:

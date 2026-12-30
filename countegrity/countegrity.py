@@ -60,6 +60,7 @@ from .ledger import (
     ACCEPTED,
     GAP_JUMP,
     IGNORED,
+    INTRO,
     Ledger,
     Record,
     Verdict,
@@ -70,6 +71,8 @@ from .ledger import (
 )
 from .store import LedgerStore
 from .texts import (
+    allow_intro_started_text,
+    allow_intro_status_text,
     break_notice_text,
     broken_log_reason,
     catch_up_notice_text,
@@ -253,6 +256,23 @@ class _AuthorLockKeyword(commands.Converter):
         raise commands.BadArgument("expected `before` or `off`")
 
 
+class _IntroKeyword(commands.Converter):
+    """The on/off/status keyword of ``count allowintro``."""
+
+    _ON = frozenset({"on", "enable", "true", "yes"})
+    _OFF = frozenset({"off", "disable", "false", "no"})
+
+    async def convert(self, ctx: commands.Context, argument: str) -> str:
+        keyword = argument.lower()
+        if keyword in self._ON:
+            return "on"
+        if keyword in self._OFF:
+            return "off"
+        if keyword == "status":
+            return "status"
+        raise commands.BadArgument("expected `on`, `off` or `status`")
+
+
 class Countegrity(commands.Cog):
     """Enforce strict sequential counting in configured channels.
 
@@ -282,7 +302,7 @@ class Countegrity(commands.Cog):
         self.config = config or Config.get_conf(
             self, identifier=CONF_IDENTIFIER, force_registration=True
         )
-        self.config.register_guild(channels={})
+        self.config.register_guild(channels={}, intro_channels={})
 
         # The ledger's number -> message id mapping lives in a per-channel
         # append-only store under Red's data dir instead of in Config, so the
@@ -389,6 +409,7 @@ class Countegrity(commands.Cog):
             "notice": None,
             "last_full_scan": None,
             "allow_same_before": 0,  # author lock: no same-author increments by default
+            "allow_intro": False,  # non-count messages before count 1 are allowed
             "audit": {"next_top": None, "sections": {}},  # sweep walk position + freshness
         }
 
@@ -509,6 +530,7 @@ class Countegrity(commands.Cog):
             return None  # unreadable: a listener must not raise, the scan heals it
         if current < 0 or allow_same_before < 0:
             return None
+        allow_intro = state.get("allow_intro", False) is True
         store = self._store_for(channel)
         entries = store.entries  # the cache; ensured loaded by _get_state
         # a scan that mutated these rows without saving (a cancelled or
@@ -521,6 +543,7 @@ class Countegrity(commands.Cog):
             last_author=state.get("last_author"),
             entries=entries,
             allow_same_before=allow_same_before,
+            allow_intro=allow_intro,
             _adopt=True,
         )
         # seed the mask from the store's cache so the live path never
@@ -884,7 +907,7 @@ class Countegrity(commands.Cog):
                 channel, self._state_from_ledger(state, ledger, last_message_id=message.id)
             )
             await self._clear_stale_live_notice(channel)
-        elif verdict.kind == IGNORED:
+        elif verdict.kind in (IGNORED, INTRO):
             return
         else:
             await self._delete_message(message)
@@ -1070,6 +1093,7 @@ class Countegrity(commands.Cog):
                 await self.config.guild(guild).channels.set(channels)
                 notice = state.get("notice") or {}
                 self._notice_views.pop(notice.get("message_id"), None)
+            await self._clear_pending_allow_intro(channel.guild, channel.id)
             self._locks.pop(channel.id, None)
             await self._drop_store(channel.id)
             self._live_notices.pop(channel.id, None)
@@ -1680,8 +1704,11 @@ class Countegrity(commands.Cog):
         checkpoint.
         """
         stored_limit = _as_int(state.get("allow_same_before", 0))
+        allow_intro = state.get("allow_intro", False) is True
         recorded = _as_int(state.get("current", 0))
-        validator, failed = await self._stream_log(channel, allow_same_before=stored_limit)
+        validator, failed = await self._stream_log(
+            channel, allow_same_before=stored_limit, allow_intro=allow_intro
+        )
         if failed:
             return  # a failed read proves nothing: retry next pass
         ledger = validator.ledger
@@ -1708,6 +1735,7 @@ class Countegrity(commands.Cog):
             # adopted and that count can simply be written again.
         new_state = self._state_from_ledger(state, ledger)
         new_state["allow_same_before"] = int(stored_limit)
+        new_state["allow_intro"] = allow_intro
         new_state["last_message_id"] = ledger.entries.get(ledger.current)
         # the re-derived rows may rewrite mids below the old tip; the mapping
         # is not the store cache, so its sync is untrusted and fingerprints the
@@ -1839,6 +1867,7 @@ class Countegrity(commands.Cog):
             records,
             last_author=last_author,
             allow_same_before=state.get("allow_same_before", 0),
+            allow_intro=state.get("allow_intro", False) is True,
         )
         # Auto-enforcement only deletes messages that back no recorded ledger
         # entry; the admin-confirmed wipe handles the rest.
@@ -3007,6 +3036,7 @@ class Countegrity(commands.Cog):
                     "to finish and run this command again if it refuses."
                 )
                 return
+            allow_intro = await self._pending_allow_intro(channel)
             # From here the channel's events are queued for the validation
             # instead of being handled: there is no checkpoint yet, so the live
             # path could only drop them.
@@ -3023,6 +3053,7 @@ class Countegrity(commands.Cog):
                 channel,
                 progress=progress,
                 exclude_message_id=getattr(getattr(ctx, "message", None), "id", None),
+                allow_intro=allow_intro,
             )
             if not scan.ok:
                 await reply.update(enable_refusal_text(channel, scan.reason, scan.violations))
@@ -3043,6 +3074,7 @@ class Countegrity(commands.Cog):
                 if detached is None:
                     state = self._enable_state(scan, tip)
                     await self._save_state(channel, state)
+                    await self._clear_pending_allow_intro(channel.guild, channel.id)
             if detached is not None:
                 await reply.update(changed_while_validating_text(channel, detached))
                 return
@@ -3058,6 +3090,7 @@ class Countegrity(commands.Cog):
         channel: discord.TextChannel,
         *,
         allow_same_before: int = 0,
+        allow_intro: bool = False,
         progress: Optional[Callable[[int], Awaitable[None]]] = None,
         exclude_message_id: Optional[int] = None,
     ) -> tuple[LogValidator, bool]:
@@ -3077,6 +3110,7 @@ class Countegrity(commands.Cog):
         """
         validator = LogValidator(
             allow_same_before=allow_same_before,
+            allow_intro=allow_intro,
             exclude_message_id=exclude_message_id,
         )
         after: Optional[int] = None
@@ -3098,6 +3132,7 @@ class Countegrity(commands.Cog):
         self,
         channel: discord.TextChannel,
         *,
+        allow_intro: bool = False,
         progress: Optional[Callable[[int], Awaitable[None]]] = None,
         exclude_message_id: Optional[int] = None,
     ) -> EnableScan:
@@ -3114,6 +3149,7 @@ class Countegrity(commands.Cog):
         """
         validator, failed = await self._stream_log(
             channel,
+            allow_intro=allow_intro,
             progress=progress,
             exclude_message_id=exclude_message_id,
         )
@@ -3129,6 +3165,7 @@ class Countegrity(commands.Cog):
             ok=True,
             ledger=validator.ledger,
             tip=validator.tip,
+            allow_intro=allow_intro,
         )
 
     def _enable_state(self, scan: EnableScan, tip: Optional[int] = None) -> dict[str, Any]:
@@ -3137,6 +3174,7 @@ class Countegrity(commands.Cog):
             tip = scan.tip
         ledger = scan.ledger
         state = self._state_from_ledger(self._new_state(), ledger, last_message_id=tip)
+        state["allow_intro"] = bool(scan.allow_intro)
         # The scan read the whole log, so every section covering it is freshly
         # derived; the sweep need not re-read it within the freshness window.
         mark_sections_verified(
@@ -3163,6 +3201,7 @@ class Countegrity(commands.Cog):
                 channels = await self.config.guild(channel.guild).channels()
                 channels.pop(str(channel.id), None)
                 await self.config.guild(channel.guild).channels.set(channels)
+                await self._clear_pending_allow_intro(channel.guild, channel.id)
                 await self._drop_store(channel.id)
                 self._live_notices.pop(channel.id, None)
                 text = "Counting disabled in this channel."
@@ -3210,6 +3249,86 @@ class Countegrity(commands.Cog):
             else:
                 text = same_author_status_text(value)
         await self._reply_in_counting_channel(ctx, text)
+
+    @count.command(name="allowintro", aliases=["allow-intro"])
+    @commands.admin_or_permissions(manage_messages=True)
+    async def count_allowintro(
+        self,
+        ctx: commands.Context,
+        keyword: _IntroKeyword = None,
+    ) -> None:
+        """Allow non-count messages before count 1 (introductory messages).
+
+        ``[p]count allowintro`` (or ``... on``) allows non-count messages posted
+        before count 1 and ``... off`` disallows them; ``... status`` shows the
+        setting. While allowed, non-count messages before count 1 are ignored
+        instead of being treated as violations; count 1 must still be the first
+        count, and every message after count 1 is enforced as usual. The
+        setting can be changed on a disabled channel too, and applies when
+        counting is enabled there.
+        """
+        if isinstance(keyword, bool):
+            keyword = "on" if keyword else "off"
+        elif keyword is not None:
+            keyword = str(keyword).lower()
+        if keyword is None:
+            keyword = "on"
+        if keyword in _IntroKeyword._ON:
+            allow = True
+        elif keyword in _IntroKeyword._OFF:
+            allow = False
+        elif keyword == "status":
+            text = allow_intro_status_text(await self._allow_intro(ctx.channel))
+            await self._reply_in_counting_channel(ctx, text)
+            return
+        else:
+            text = "Use `on`, `off` or `status`, e.g. `[p]count allowintro on`."
+            await self._reply_in_counting_channel(ctx, text)
+            return
+        error = await self._set_allow_intro(ctx.channel, allow)
+        text = error if error is not None else allow_intro_status_text(allow)
+        await self._reply_in_counting_channel(ctx, text)
+
+    async def _pending_allow_intro(self, channel: discord.TextChannel) -> bool:
+        """The intro setting saved for a not-yet-enabled channel (default off)."""
+        values = await self.config.guild(channel.guild).intro_channels()
+        return values.get(str(channel.id), False) is True
+
+    async def _clear_pending_allow_intro(self, guild: Any, channel_id: int) -> None:
+        """Drop a not-yet-enabled channel's saved intro setting, if any."""
+        values = await self.config.guild(guild).intro_channels()
+        if values.pop(str(channel_id), None) is not None:
+            await self.config.guild(guild).intro_channels.set(values)
+
+    async def _allow_intro(self, channel: discord.TextChannel) -> bool:
+        """The channel's intro allowance: state when enabled, else its pending setting."""
+        state = await self._get_state(channel)
+        if state is None:
+            return await self._pending_allow_intro(channel)
+        return state.get("allow_intro", False) is True
+
+    async def _set_allow_intro(
+        self, channel: discord.TextChannel, allow: bool
+    ) -> Optional[str]:
+        """Persist the intro allowance; returns an error message or ``None``.
+
+        Once count 1 has been accepted the intro window is over, so changing
+        the setting is refused: disabling it would re-derive allowed historical
+        intro messages as violations on the next scan.
+        """
+        async with self._lock_for(channel.id):
+            state = await self._get_state(channel)
+            if state is None:
+                values = await self.config.guild(channel.guild).intro_channels()
+                values[str(channel.id)] = bool(allow)
+                await self.config.guild(channel.guild).intro_channels.set(values)
+                return None
+            current = int(state["current"])
+            if current >= 1:
+                return allow_intro_started_text(channel, current)
+            state["allow_intro"] = bool(allow)
+            await self._save_state(channel, state)
+            return None
 
     async def _reply_in_counting_channel(self, ctx: commands.Context, text: str) -> None:
         """Reply to *ctx*; inside a counting channel use the live-notice path."""
@@ -3274,6 +3393,7 @@ class Countegrity(commands.Cog):
                     else "Last counted by: nobody yet"
                 )
                 lines.append(same_author_status_text(int(state.get("allow_same_before", 0))))
+                lines.append(allow_intro_status_text(state.get("allow_intro", False) is True))
                 notice = state.get("notice")
                 if notice:
                     missing = format_count(notice["missing_number"])

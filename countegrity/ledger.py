@@ -20,6 +20,12 @@ highest count for which a same-author increment is still accepted. Counts at
 or below it re-derive as accepted forever, which keeps whole-log scans
 idempotent; from ``allow_same_before + 1`` on, counts must alternate.
 
+``allow_intro`` softens rule 2 only before the sequence has started: while
+``current`` is 0, non-count user messages are ignored (allowed as
+introductory messages) instead of being violations. Once count 1 is
+accepted, every later message is enforced exactly as usual, and that stays
+true for the whole logged history when it is re-derived.
+
 The sequence always starts at 1: the first accepted count must be ``"1"``,
 and any number that cannot continue the sequence from 1 is a violation. The
 ledger is the persisted checkpoint, but it is a re-derivable function of the
@@ -40,6 +46,7 @@ __all__ = [
     "EXTRA_COMPONENTS",
     "GAP_JUMP",
     "IGNORED",
+    "INTRO",
     "NOT_A_COUNT",
     "SAME_AUTHOR",
     "WEBHOOK",
@@ -108,6 +115,7 @@ DUPLICATE = "duplicate"  # a number that was already counted
 EXTRA_COMPONENTS = "extra_components"  # right number/author, but carries extras
 GAP_JUMP = "gap_jump"  # number jumps over the expected one (missed counts)
 IGNORED = "ignored"  # bot or system message: never processed
+INTRO = "intro"  # non-count message before count 1, allowed by allow_intro
 NOT_A_COUNT = "not_a_count"  # content is not a strict positive integer
 SAME_AUTHOR = "same_author"  # same user as the last accepted count
 WEBHOOK = "webhook"  # a webhook message: never a count, always enforced
@@ -193,7 +201,9 @@ class Ledger:
     commands. ``allow_same_before`` softens rule 4 (the author lock): a
     same-author increment is accepted for counts up to and including it,
     which keeps historical same-author counts re-derivable while the lock is
-    enforced above it.
+    enforced above it. ``allow_intro`` softens rule 2 before count 1: while
+    ``current`` is 0, non-count user messages are allowed (see the module
+    docstring).
     """
 
     def __init__(
@@ -202,6 +212,7 @@ class Ledger:
         last_author: Optional[int] = None,
         entries: Optional[Mapping[int, int]] = None,
         allow_same_before: int = 0,
+        allow_intro: bool = False,
         *,
         _adopt: bool = False,
     ) -> None:
@@ -213,6 +224,7 @@ class Ledger:
         # instead of copying so the live path never copies the ledger.
         self.entries: dict[int, int] = entries if _adopt else dict(entries or {})
         self.allow_same_before = allow_same_before
+        self.allow_intro = allow_intro
         self._mask: Optional[int] = None
 
     @property
@@ -246,6 +258,8 @@ class Ledger:
 
         number = parse_count(record.content)
         if number is None:
+            if self.allow_intro and self.current == 0:
+                return Verdict(INTRO)
             return Verdict(NOT_A_COUNT, expected=self.next_expected)
 
         if number != self.next_expected:

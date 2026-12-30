@@ -111,6 +111,7 @@ async def seed(
     ledger=None,
     notice=None,
     allow_same_before=0,
+    allow_intro=False,
 ):
     """Replace the channel state wholesale (like enable plus manual tweaks)."""
     entries = dict(ledger or {})
@@ -124,6 +125,7 @@ async def seed(
         "notice": notice,
         "last_full_scan": None,
         "allow_same_before": allow_same_before,
+        "allow_intro": allow_intro,
     }
     await cog._save_state(channel, state)
 

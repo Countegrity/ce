@@ -123,9 +123,10 @@ class LogValidator:
         self,
         *,
         allow_same_before: int = 0,
+        allow_intro: bool = False,
         exclude_message_id: Optional[int] = None,
     ) -> None:
-        self.strict = Ledger(allow_same_before=allow_same_before)
+        self.strict = Ledger(allow_same_before=allow_same_before, allow_intro=allow_intro)
         self.violations = ViolationSample()
         self.records = 0  # every record read, for the progress notice
         self.tip: Optional[int] = None  # the newest record read
@@ -168,6 +169,7 @@ class EnableScan:
     ledger: Optional[Ledger] = None  # the derivation to adopt
     tip: Optional[int] = None  # the newest message the scan read
     violations: ViolationSample = field(default_factory=ViolationSample)
+    allow_intro: bool = False  # carry the intro setting the scan accepted with
 
 
 @dataclass(frozen=True)

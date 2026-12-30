@@ -152,6 +152,7 @@ def replay_section(
     *,
     last_author: Optional[int],
     allow_same_before: int = 0,
+    allow_intro: bool = False,
 ) -> tuple[Ledger, list[tuple[Record, Verdict]]]:
     """Re-derive numbers [start..end] by replaying *records* after the prefix.
 
@@ -171,6 +172,8 @@ def replay_section(
     sequence is waiting for is accepted even when only the author lock rejects
     it (see the loop below): the checkpoint proves that count was accepted, so
     the section must re-derive it rather than report a false breach.
+    *allow_intro* lets non-count messages before count 1 re-derive as allowed
+    intros, exactly as the live path and whole-log validation treat them.
     """
     prefix = {n: mid for n, mid in persisted_entries.items() if n < start}
     ledger = Ledger(
@@ -178,6 +181,7 @@ def replay_section(
         last_author=last_author,
         entries=prefix,
         allow_same_before=allow_same_before,
+        allow_intro=allow_intro,
     )
     violations: list[tuple[Record, Verdict]] = []
     for record in records:
